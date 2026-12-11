@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(super) struct InitBindings {
     substitutions: Vec<(Variable, Term)>,
+    evaluator: QueryEvaluator,
     pub(super) hidden: Vec<String>,
 }
 
@@ -24,6 +25,7 @@ impl InitBindings {
         let Some(bindings) = bindings.filter(|bindings| !bindings.is_empty()) else {
             return Ok(Self {
                 substitutions,
+                evaluator: QueryEvaluator::new(),
                 hidden,
             });
         };
@@ -76,28 +78,27 @@ impl InitBindings {
                 term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?,
             ));
         }
+        // spareval optimizes before applying runtime substitutions. For
+        // example it can fold BOUND(?x) to false in an empty pattern.
+        let evaluator = if substitutions.is_empty() {
+            QueryEvaluator::new()
+        } else {
+            QueryEvaluator::new().without_optimizations()
+        };
         Ok(Self {
             substitutions,
+            evaluator,
             hidden,
         })
     }
 
-    pub(super) fn evaluator(&self) -> QueryEvaluator {
-        let evaluator = QueryEvaluator::new();
-        if self.substitutions.is_empty() {
-            evaluator
-        } else {
-            // spareval optimizes before applying runtime substitutions. For
-            // example it can fold BOUND(?x) to false in an empty pattern.
-            evaluator.without_optimizations()
-        }
-    }
-
-    pub(super) fn apply<'a>(&self, mut query: PreparedQuery<'a>) -> PreparedQuery<'a> {
+    /// Prepare `query` with the bindings substituted.
+    pub(super) fn prepare<'a>(&'a self, query: &'a Query) -> PreparedQuery<'a> {
+        let mut prepared = self.evaluator.prepare(query);
         for (variable, term) in &self.substitutions {
-            query = query.substitute_variable(variable.clone(), term.clone());
+            prepared = prepared.substitute_variable(variable.clone(), term.clone());
         }
-        query
+        prepared
     }
 }
 

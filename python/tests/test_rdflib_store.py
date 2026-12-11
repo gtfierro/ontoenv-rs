@@ -55,6 +55,12 @@ def temporary_env():
         env.close()
 
 
+def _new_env(tmp_path: Path, temporary: bool) -> OntoEnv:
+    if temporary:
+        return OntoEnv(temporary=True, offline=True)
+    return OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+
+
 def test_standalone_store_is_empty_read_only() -> None:
     store = OntoEnvStore()
     graph = Graph(store=store, identifier=URIRef("urn:g"))
@@ -419,10 +425,7 @@ def test_views_carry_env_namespaces(tmp_path: Path, temporary: bool) -> None:
     src = tmp_path / "src"
     src.mkdir()
     root, dep = _write_import_pair(src)
-    if temporary:
-        env = OntoEnv(temporary=True, offline=True)
-    else:
-        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    env = _new_env(tmp_path, temporary)
     try:
         env.add(str(dep))
         env.add(str(root))
@@ -462,10 +465,7 @@ def test_view_pickle_round_trip(tmp_path: Path, temporary: bool, kind: str) -> N
             ttl.write('<urn:shared> <urn:label> "shared"@en .\n')
     with dep.open("a") as ttl:
         ttl.write('[] <urn:count> 42 .\n')
-    if temporary:
-        env = OntoEnv(temporary=True, offline=True)
-    else:
-        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    env = _new_env(tmp_path, temporary)
     named_triples = "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }"
     try:
         for path in (root, dep, DEMO_TTL):
@@ -567,10 +567,7 @@ def test_views_are_real_rdflib_graphs(tmp_path: Path, temporary: bool, kind: str
     root, dep = _write_import_pair(src)
     with dep.open("a") as ttl:
         ttl.write("<urn:shared> <urn:other> 1, 2 . <urn:another> <urn:other> 1 .\n")
-    if temporary:
-        env = OntoEnv(temporary=True, offline=True)
-    else:
-        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    env = _new_env(tmp_path, temporary)
     try:
         env.add(str(dep))
         env.add(str(root))
@@ -651,10 +648,7 @@ def test_view_works_as_pyshacl_data_graph(tmp_path: Path, temporary: bool) -> No
 
     shapes = tmp_path / "shapes.ttl"
     shapes.write_text(_SHAPES_TTL)
-    if temporary:
-        env = OntoEnv(temporary=True, offline=True)
-    else:
-        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    env = _new_env(tmp_path, temporary)
     try:
         env.add(str(shapes))
         env.flush()
@@ -696,10 +690,7 @@ def test_query_init_bindings_follow_rdflib(tmp_path: Path, temporary: bool, targ
     src = tmp_path / "src"
     src.mkdir()
     root, dep = _write_import_pair(src)
-    if temporary:
-        env = OntoEnv(temporary=True, offline=True)
-    else:
-        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    env = _new_env(tmp_path, temporary)
     try:
         env.add(str(dep))
         env.add(str(root))
@@ -788,10 +779,7 @@ def test_prepared_queries_respect_graph_scope(tmp_path: Path, temporary: bool, t
     src = tmp_path / "src"
     src.mkdir()
     root, dep = _write_import_pair(src)
-    if temporary:
-        env = OntoEnv(temporary=True, offline=True)
-    else:
-        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    env = _new_env(tmp_path, temporary)
     try:
         env.add(str(dep))
         env.add(str(root))

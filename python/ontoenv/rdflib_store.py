@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Generator, Iterable, Iterator, Mapping
 from itertools import chain
-from typing import Any, Literal, SupportsIndex
+from typing import Any, Literal, SupportsIndex, cast
 
 from rdflib import BNode, Dataset, Graph, URIRef, plugin
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID
@@ -42,27 +42,22 @@ def _context_identifier(context: Any) -> Any:
     return getattr(context, "identifier", context)
 
 
-def _inject_prefixes(query: str, init_ns: Mapping[str, Any] | None) -> str:
-    if not init_ns:
-        return query
-    prefix_lines = [f"PREFIX {prefix}: <{namespace}>" for prefix, namespace in init_ns.items()]
-    return "\n".join(prefix_lines + [query])
-
-
-def _query_text(
+def _query_source(
     query: Any, init_ns: Mapping[str, Any] | None, base: str | None
-) -> tuple[str, str | None]:
-    """Recover the source and resolution context captured by RDFLib's prepareQuery."""
+) -> tuple[str, dict[str, str] | None, str | None]:
+    """Split a query into its source, namespace bindings and base IRI.
+
+    For an RDFLib ``prepareQuery`` result these come from preparation time:
+    later bindings on the calling graph must not change the query's meaning.
+    """
     if not isinstance(query, str):
         original = getattr(query, "_original_args", None)
         if original is None:
             raise NotImplementedError("this query object has no SPARQL source")
-        source, _, base = original
-        # RDFLib resolves prepared names at preparation time. Later bindings
-        # on the calling graph must not change the meaning of the query.
-        query = _inject_prefixes(source, dict(query.prologue.namespace_manager.namespaces()))
-        return query, base
-    return _inject_prefixes(query, init_ns), base
+        init_ns = dict(query.prologue.namespace_manager.namespaces())
+        query, _, base = original
+    prefixes = {prefix: str(namespace) for prefix, namespace in init_ns.items()} if init_ns else None
+    return query, prefixes, base
 
 
 def _normalize_mode(mode: str) -> Mode:
@@ -93,8 +88,15 @@ def add_triples_to_graph(graph: Graph, triples: Iterable[tuple[Any, Any, Any]]) 
         add(triple)
 
 
-def _copy_env_into_store(env: Any, store: "OntoEnvStore") -> None:
-    store._backend.bind_env_snapshot(env)
+def _materialized_backend(
+    rows: Iterable[tuple[tuple[Node, Node, Node], Iterable[Node | None]]],
+) -> _RdfLibStoreBackend:
+    """Copy grouped ``(triple, contexts)`` rows into a new in-memory backend."""
+    backend = _RdfLibStoreBackend()
+    backend.bind_materialized_snapshot(
+        (*triple, context) for triple, contexts in rows for context in contexts
+    )
+    return backend
 
 
 def dataset_from_snapshot(snapshot: Any, graph_names: list[str] | None = None) -> Dataset:
@@ -284,13 +286,7 @@ class OntoEnvStore(_PrefixTable, Store):
         # collisions across versions. The owner pins catalog/config as well.
         backend = snapshot._backend(graph_names)
         if mode == "copy":
-            copied = _RdfLibStoreBackend()
-            copied.bind_materialized_snapshot(
-                (*triple, context)
-                for triple, contexts in backend.triples(None, None, None, None)
-                for context in contexts
-            )
-            backend = copied
+            backend = _materialized_backend(backend.triples(None, None, None, None))
         namespaces = (
             snapshot.get_namespaces() if graph_names is None
             else snapshot.get_namespaces_for_graphs(graph_names)
@@ -327,7 +323,7 @@ class OntoEnvStore(_PrefixTable, Store):
                 "backend='rdf5d' requires a managed persistent OntoEnv; temporary "
                 "environments and graph_store-backed environments must use backend='copy'"
             )
-        _copy_env_into_store(env, self)
+        self._backend.bind_env_snapshot(env)
         self._env_mode = "copy"
 
         self._prefix_to_namespace.clear()
@@ -412,12 +408,13 @@ class OntoEnvStore(_PrefixTable, Store):
         queryGraph: str,
         **kwargs: Any,
     ) -> Result:
-        query_text, base = _query_text(query, initNs, kwargs.get("base"))
+        source, prefixes, base = _query_source(query, initNs, kwargs.get("base"))
         return self._backend.query(
-            query_text,
+            source,
             dict(initBindings) if initBindings else None,
             queryGraph,
             base,
+            prefixes,
         )
 
     def update(
@@ -550,11 +547,11 @@ class _ViewStore(_PrefixTable, Store):
         queryGraph: Any = None,
         **kwargs: Any,
     ) -> Result:
-        query_text, base = _query_text(query, initNs, kwargs.get("base"))
+        source, prefixes, base = _query_source(query, initNs, kwargs.get("base"))
         bindings = dict(initBindings) if initBindings else None
         if self._scope is not None:
-            return self._backend.query_scoped(query_text, list(self._scope), bindings, base)
-        return self._backend.query(query_text, bindings, None, base)
+            return self._backend.query_scoped(source, list(self._scope), bindings, base, prefixes)
+        return self._backend.query(source, bindings, None, base, prefixes)
 
 
 class ViewGraph(Graph):
@@ -604,7 +601,6 @@ class ViewGraph(Graph):
     ):
         store = _ViewStore(backend, scope)
         super().__init__(store=store, identifier=identifier, bind_namespaces="none")
-        self._view_store = store
         self._backend = backend
         self._scope = scope
         for prefix, namespace in (namespaces or {}).items():
@@ -639,7 +635,7 @@ class ViewGraph(Graph):
         return super().triples((triple, predicate, obj))
 
     def __contains__(self, triple: Any) -> bool:
-        return self._view_store.contains(triple)
+        return cast(_ViewStore, self.store).contains(triple)
 
     # -- fast scoped accessors (fall back to rdflib for paths) --
 
@@ -726,10 +722,7 @@ def _restore_view_graph(
     rows: list[tuple[tuple[Node, Node, Node], list[Node | None]]],
     base: str | None,
 ) -> ViewGraph:
-    backend = _RdfLibStoreBackend()
-    backend.bind_materialized_snapshot(
-        (*triple, context) for triple, contexts in rows for context in contexts
-    )
+    backend = _materialized_backend(rows)
     if scope is not None:
         # A managed closure scans canonical members, but its flattened graph
         # can be named after the requested alias. Include that serialized context.

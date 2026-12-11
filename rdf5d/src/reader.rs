@@ -404,6 +404,17 @@ impl R5tuFile {
         }
     }
 
+    /// Looks up a term's id, on-disk or already interned, without interning.
+    ///
+    /// Returns `None` only when the term is in neither dictionary, so it can
+    /// match nothing in the data or in a patch built over this file.
+    pub fn lookup_term_id(&self, term: &DecodedTerm<'_>) -> Option<u64> {
+        self.term_id(term).or_else(|| {
+            let overflow = self.term_overflow.lock().unwrap();
+            overflow.map.get(term).copied()
+        })
+    }
+
     /// Resolves a decoded term to a stable term id for SPARQL evaluation.
     ///
     /// In-dictionary terms map to their on-disk id (`< n_terms`). Any other

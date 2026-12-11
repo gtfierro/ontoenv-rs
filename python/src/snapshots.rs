@@ -132,7 +132,7 @@ impl PyEnvironmentSnapshot {
         Ok(PyRdfLibStoreBackend::from_backend(
             RdfLibStoreBackend::EnvSnapshotRdf5d {
                 snapshot: inner.rdf(),
-                scope: Some(Arc::new(names)),
+                scope: Arc::new(names),
                 patch: None,
             },
         ))
