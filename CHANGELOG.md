@@ -4,6 +4,11 @@ All notable changes to this project are documented here. Releases follow [Semant
 
 ---
 
+## [0.7.0] — 2026-12-11
+
+First stable 0.7 release. It contains the changes from 0.7.0-rc.1 through
+0.7.0-rc.3 below, with no further code changes since rc.3.
+
 ## [0.7.0-rc.3] — 2026-12-11
 
 ### Changed
