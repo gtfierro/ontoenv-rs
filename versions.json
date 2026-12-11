@@ -1,0 +1,35 @@
+{
+  "default": "versions/v0.7.0/",
+  "versions": [
+    {
+      "label": "0.7.0-rc.3 (prerelease)",
+      "path": "versions/v0.7.0-rc.3/",
+      "kind": "prerelease"
+    },
+    {
+      "label": "0.7.0-rc.2 (prerelease)",
+      "path": "versions/v0.7.0-rc.2/",
+      "kind": "prerelease"
+    },
+    {
+      "label": "0.7.0-rc.1 (prerelease)",
+      "path": "versions/v0.7.0-rc.1/",
+      "kind": "prerelease"
+    },
+    {
+      "label": "0.7.0 (stable)",
+      "path": "versions/v0.7.0/",
+      "kind": "stable"
+    },
+    {
+      "label": "0.6.4",
+      "path": "versions/v0.6.4/",
+      "kind": "stable"
+    },
+    {
+      "label": "Development (main)",
+      "path": "dev/",
+      "kind": "development"
+    }
+  ]
+}
