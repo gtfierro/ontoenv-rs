@@ -45,6 +45,12 @@ Persistent local environments read closures directly from the rdf5d mmap
 snapshot. Temporary environments and those using a custom ``graph_store=``
 normalize the closure into a private in-memory read snapshot instead.
 
+Pickling a closure or union materializes the selected graph data in the
+pickle. A Python worker with OntoEnv installed can unpickle it as a
+read-only ``ViewGraph`` with the same identifier, namespace bindings and
+named-graph membership, even after the source environment has closed.
+The size and cost of the pickle grow with the selected data.
+
 .. code-block:: python
 
    view, names = env.get_closure("https://example.org/site")

@@ -126,10 +126,12 @@ After ``env.bind_namespace()`` or ``env.unbind_namespace()``, obtain a new
 dataset or view, or refresh an existing store-backed dataset, to see the
 change. Existing copies keep their own bindings.
 
-A ``ViewGraph`` supports ``view.bind(prefix, namespace, override=True)``
-for local changes. Its binding method has no ``replace`` argument; its
-``override`` flag controls replacement. The view's prefixes take precedence
-over rdflib defaults when the view is serialized.
+A ``ViewGraph`` inherits RDFLib's ``bind()`` and ``namespaces()`` methods.
+Use ``view.bind("site", "urn:site:", replace=True)`` to rebind a prefix
+locally. Iterate over ``view.namespaces()`` for ``(prefix, URIRef)`` pairs,
+or use ``dict(view.namespaces())["site"]`` for a lookup. The OntoEnv
+convenience method ``view.namespace("site")`` returns the IRI as a string,
+or ``None`` for an unknown prefix.
 
 Editing source declarations
 ---------------------------

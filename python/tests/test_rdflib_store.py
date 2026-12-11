@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pickle
 from pathlib import Path
 
 import pytest
@@ -439,8 +440,8 @@ def test_views_carry_env_namespaces(tmp_path: Path, temporary: bool) -> None:
 
         pairs = dict(closure.namespaces())
         assert pairs["dep"] == URIRef("urn:dep#")
-        with pytest.warns(DeprecationWarning):
-            assert closure.namespaces["dep"] == "urn:dep#"  # legacy dict access
+        with pytest.raises(TypeError):
+            _ = closure.namespaces["dep"]
 
         union, _ = env.get_union(["urn:dep"])
         assert union.namespace("dep") == "urn:dep#"
@@ -448,6 +449,52 @@ def test_views_carry_env_namespaces(tmp_path: Path, temporary: bool) -> None:
     finally:
         env.close()
 
+
+@pytest.mark.parametrize("temporary", [False, True])
+@pytest.mark.parametrize("kind", ["closure", "union"])
+def test_view_pickle_round_trip(tmp_path: Path, temporary: bool, kind: str) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    root, dep = _write_import_pair(src)
+    for path in (root, dep):
+        with path.open("a") as ttl:
+            ttl.write('<urn:shared> <urn:label> "shared"@en .\n')
+    with dep.open("a") as ttl:
+        ttl.write('[] <urn:count> 42 .\n')
+    if temporary:
+        env = OntoEnv(temporary=True, offline=True)
+    else:
+        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    named_triples = "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }"
+    try:
+        for path in (root, dep, DEMO_TTL):
+            env.add(str(path))
+        env.flush()
+        if kind == "closure":
+            view, _ = env.get_closure("urn:root")
+        else:
+            view, _ = env.get_union(["urn:root", "urn:dep"])
+        view.bind("local", "urn:local:")
+        view.base = "urn:base:"
+        triples = set(view)
+        named = set(view.query(named_triples))
+        namespaces = dict(view.namespaces())
+        identifier = view.identifier
+        payload = pickle.dumps(view)
+    finally:
+        env.close()
+
+    restored = pickle.loads(payload)
+    assert type(restored) is type(view)
+    assert restored.identifier == identifier
+    assert restored.base == "urn:base:"
+    assert set(restored) == triples
+    assert len(restored) == len(triples)
+    assert set(restored.query(named_triples)) == named
+    assert restored.query('ASK { <urn:shared> <urn:label> "shared"@en }').askAnswer
+    assert dict(restored.namespaces()) == namespaces
+    with pytest.raises(ValueError, match="read-only"):
+        restored.remove((None, None, None))
 
 
 @pytest.mark.parametrize("temporary", [False, True])

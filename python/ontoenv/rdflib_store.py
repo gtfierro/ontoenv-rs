@@ -20,11 +20,10 @@ to ``copy`` otherwise.
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Generator, Iterable, Iterator, Mapping
-from typing import Any, Literal
+from typing import Any, Literal, SupportsIndex
 
-from rdflib import Dataset, Graph, URIRef, plugin
+from rdflib import BNode, Dataset, Graph, URIRef, plugin
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID
 from rdflib.paths import Path as RdflibPath
 from rdflib.query import Result
@@ -439,60 +438,6 @@ except Exception:
     pass
 
 
-def _warn_dict_namespaces() -> None:
-    warnings.warn(
-        "Dict-style access to ViewGraph.namespaces is deprecated; call "
-        "ViewGraph.namespaces() to iterate (prefix, URIRef) pairs, or use "
-        "ViewGraph.namespace(prefix) to look up a single prefix.",
-        DeprecationWarning,
-        stacklevel=3,
-    )
-
-
-class _CallableNamespaces(dict):
-    """A ``dict`` of prefix bindings that can also be called like
-    :meth:`rdflib.Graph.namespaces`, yielding ``(prefix, URIRef)`` pairs.
-
-    Dict-style access is deprecated and emits a ``DeprecationWarning``.
-    """
-
-    def __call__(self) -> Iterator[tuple[str, URIRef]]:
-        for prefix, namespace in dict.items(self):
-            yield prefix, URIRef(namespace)
-
-    def __getitem__(self, key):
-        _warn_dict_namespaces()
-        return super().__getitem__(key)
-
-    def __iter__(self):
-        _warn_dict_namespaces()
-        return super().__iter__()
-
-    def __contains__(self, key):
-        _warn_dict_namespaces()
-        return super().__contains__(key)
-
-    def __len__(self):
-        _warn_dict_namespaces()
-        return super().__len__()
-
-    def get(self, *args):
-        _warn_dict_namespaces()
-        return super().get(*args)
-
-    def keys(self):
-        _warn_dict_namespaces()
-        return super().keys()
-
-    def values(self):
-        _warn_dict_namespaces()
-        return super().values()
-
-    def items(self):
-        _warn_dict_namespaces()
-        return super().items()
-
-
 class _ViewStore(_PrefixTable, Store):
     """Read-only rdflib ``Store`` over a scope of named graphs in a backend.
 
@@ -641,6 +586,7 @@ class ViewGraph(Graph):
         scope: Tuple of graph IRIs to scope against, or ``None`` for
             all graphs in the backend.
         namespaces: Optional dict of ``{prefix: namespace}`` bindings.
+        identifier: RDFLib graph identifier. Defaults to a fresh blank node.
     """
 
     def __init__(
@@ -648,14 +594,27 @@ class ViewGraph(Graph):
         backend: Any,
         scope: tuple[str, ...] | None = None,
         namespaces: Mapping[str, str] | None = None,
+        *,
+        identifier: URIRef | BNode | None = None,
     ):
         store = _ViewStore(backend, scope)
-        super().__init__(store=store, bind_namespaces="none")
+        super().__init__(store=store, identifier=identifier, bind_namespaces="none")
         self._view_store = store
         self._backend = backend
         self._scope = scope
         for prefix, namespace in (namespaces or {}).items():
             store.bind(prefix, URIRef(namespace), override=True)
+
+    def __reduce_ex__(self, protocol: SupportsIndex) -> tuple[Any, ...]:
+        # Grouped rows retain named-graph membership for SPARQL GRAPH queries
+        # and include the closure transformations visible to the caller.
+        if self._scope is None:
+            rows = self._backend.triples(None, None, None, None)
+        else:
+            rows = self._backend.triples_scoped(list(self._scope), None, None, None)
+        return _restore_view_graph, (
+            self.identifier, self._scope, dict(self.namespaces()), list(rows), self.base,
+        )
 
     # -- triple pattern access --
 
@@ -727,13 +686,6 @@ class ViewGraph(Graph):
 
     # -- namespaces --
 
-    @property
-    def namespaces(self) -> "_CallableNamespaces":  # type: ignore[override]
-        """Prefix bindings; callable like :meth:`rdflib.Graph.namespaces`
-        (yields ``(prefix, URIRef)`` pairs). Dict-style access is deprecated.
-        """
-        return _CallableNamespaces({p: str(n) for p, n in self.store.namespaces()})
-
     def namespace(self, prefix: str) -> str | None:
         """Resolve a prefix to a namespace IRI (as a plain ``str``)."""
         ns = self.store.namespace(prefix)
@@ -752,3 +704,19 @@ class ViewGraph(Graph):
         return f"<ViewGraph: {scope_info}, {n} triples>"
 
     __str__ = __repr__
+
+
+def _restore_view_graph(
+    identifier: URIRef | BNode,
+    scope: tuple[str, ...] | None,
+    namespaces: dict[str, URIRef],
+    rows: list[tuple[tuple[Node, Node, Node], list[Node | None]]],
+    base: str | None,
+) -> ViewGraph:
+    backend = _RdfLibStoreBackend()
+    backend.bind_materialized_snapshot(
+        (*triple, context) for triple, contexts in rows for context in contexts
+    )
+    view = ViewGraph(backend, scope, namespaces, identifier=identifier)
+    view.base = base
+    return view

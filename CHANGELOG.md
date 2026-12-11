@@ -6,6 +6,14 @@ All notable changes to this project are documented here. Releases follow [Semant
 
 ## [Unreleased]
 
+### Changed
+
+- Closure and union views now inherit RDFLib's `Graph.namespaces()` method.
+  Replace `view.namespaces["ex"]` with `dict(view.namespaces())["ex"]` for
+  a `URIRef`, or `view.namespace("ex")` for the IRI as a string.
+- Pickling a closure or union view captures its data and prefix bindings.
+  Unpickling restores an independent, read-only `ViewGraph` in memory.
+
 ### Fixed
 - SPARQL `initBindings` on views and datasets now pre-bind a variable wherever
   it occurs, as rdflib does, including variables the `SELECT` does not project
