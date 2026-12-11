@@ -21,6 +21,7 @@ to ``copy`` otherwise.
 from __future__ import annotations
 
 from collections.abc import Generator, Iterable, Iterator, Mapping
+from itertools import chain
 from typing import Any, Literal, SupportsIndex
 
 from rdflib import BNode, Dataset, Graph, URIRef, plugin
@@ -48,7 +49,9 @@ def _inject_prefixes(query: str, init_ns: Mapping[str, Any] | None) -> str:
     return "\n".join(prefix_lines + [query])
 
 
-def _query_text(query: Any, init_ns: Mapping[str, Any] | None) -> str:
+def _query_text(
+    query: Any, init_ns: Mapping[str, Any] | None, base: str | None
+) -> tuple[str, str | None]:
     """Recover the source and resolution context captured by RDFLib's prepareQuery."""
     if not isinstance(query, str):
         original = getattr(query, "_original_args", None)
@@ -58,8 +61,8 @@ def _query_text(query: Any, init_ns: Mapping[str, Any] | None) -> str:
         # RDFLib resolves prepared names at preparation time. Later bindings
         # on the calling graph must not change the meaning of the query.
         query = _inject_prefixes(source, dict(query.prologue.namespace_manager.namespaces()))
-        return f"BASE <{base}>\n{query}" if base else query
-    return _inject_prefixes(query, init_ns)
+        return query, base
+    return _inject_prefixes(query, init_ns), base
 
 
 def _normalize_mode(mode: str) -> Mode:
@@ -409,11 +412,12 @@ class OntoEnvStore(_PrefixTable, Store):
         queryGraph: str,
         **kwargs: Any,
     ) -> Result:
-        query_text = _query_text(query, initNs)
+        query_text, base = _query_text(query, initNs, kwargs.get("base"))
         return self._backend.query(
             query_text,
             dict(initBindings) if initBindings else None,
             queryGraph,
+            base,
         )
 
     def update(
@@ -546,11 +550,11 @@ class _ViewStore(_PrefixTable, Store):
         queryGraph: Any = None,
         **kwargs: Any,
     ) -> Result:
-        query_text = _query_text(query, initNs)
+        query_text, base = _query_text(query, initNs, kwargs.get("base"))
         bindings = dict(initBindings) if initBindings else None
         if self._scope is not None:
-            return self._backend.query_scoped(query_text, list(self._scope), bindings)
-        return self._backend.query(query_text, bindings, None)
+            return self._backend.query_scoped(query_text, list(self._scope), bindings, base)
+        return self._backend.query(query_text, bindings, None, base)
 
 
 class ViewGraph(Graph):
@@ -726,6 +730,13 @@ def _restore_view_graph(
     backend.bind_materialized_snapshot(
         (*triple, context) for triple, contexts in rows for context in contexts
     )
+    if scope is not None:
+        # A managed closure scans canonical members, but its flattened graph
+        # can be named after the requested alias. Include that serialized context.
+        named_contexts = dict.fromkeys(
+            name for _, contexts in rows for name in contexts if name is not None
+        )
+        scope = tuple(dict.fromkeys(chain(scope, map(str, named_contexts))))
     view = ViewGraph(backend, scope, namespaces, identifier=identifier)
     view.base = base
     return view

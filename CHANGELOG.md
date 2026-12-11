@@ -25,7 +25,12 @@ All notable changes to this project are documented here. Releases follow [Semant
   with their preparation-time prefixes and base IRI. `FROM`, `FROM NAMED`
   and `GRAPH` select the same data as the equivalent text query.
 - A managed closure exposes its flattened root as its only named graph.
-  Explicit dataset clauses give the same results before and after pickling.
+  Explicit dataset clauses and closures opened through an alias retain
+  their query results after pickling.
+- Iterating, serializing and pickling a managed closure preserve synthesized
+  ontology declarations, including for files without an explicit declaration.
+- Text SPARQL queries on views and datasets resolve relative IRIs against the
+  `base=` argument. A `BASE` declaration in the query takes precedence.
 - `ViewGraph.subjects()`, `predicates()` and `objects()` preserve repeated
   terms by default and deduplicate when called with `unique=True`, as in RDFLib.
 - The package now ships its type information (`ontoenv/_native.pyi` and

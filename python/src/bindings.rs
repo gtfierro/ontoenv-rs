@@ -4,8 +4,9 @@ use oxrdf::{Term, Variable};
 use pyo3::prelude::*;
 use spareval::{PreparedQuery, QueryEvaluator};
 use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
+use spargebra::term::{NamedNodePattern, TermPattern};
 use spargebra::Query;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct InitBindings {
     substitutions: Vec<(Variable, Term)>,
@@ -19,37 +20,61 @@ impl InitBindings {
         bindings: Option<HashMap<String, Py<PyAny>>>,
     ) -> PyResult<Self> {
         let mut substitutions = Vec::new();
-        for (name, term) in bindings.into_iter().flatten() {
-            // A name outside the SPARQL variable grammar cannot occur in the query.
-            if let Ok(variable) = Variable::new(name.trim_start_matches(['?', '$'])) {
-                substitutions.push((
-                    variable,
-                    term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?,
-                ));
-            }
-        }
         let mut hidden = Vec::new();
-        if !substitutions.is_empty() {
-            let is_select = matches!(parsed, Query::Select { .. });
-            let (Query::Select { pattern, .. }
-            | Query::Construct { pattern, .. }
+        let Some(bindings) = bindings.filter(|bindings| !bindings.is_empty()) else {
+            return Ok(Self {
+                substitutions,
+                hidden,
+            });
+        };
+
+        let mut template_variables = HashSet::new();
+        let is_select = matches!(parsed, Query::Select { .. });
+        let pattern = match parsed {
+            Query::Select { pattern, .. }
             | Query::Ask { pattern, .. }
-            | Query::Describe { pattern, .. }) = parsed;
-            if is_select {
-                let mut visible = std::collections::HashSet::new();
-                pattern.on_in_scope_variable(|v| {
-                    visible.insert(v);
-                });
-                hidden.extend(
-                    substitutions
-                        .iter()
-                        .filter(|(v, _)| !visible.contains(v))
-                        .map(|(v, _)| v.as_str().to_owned()),
-                );
+            | Query::Describe { pattern, .. } => pattern,
+            Query::Construct {
+                pattern, template, ..
+            } => {
+                // The template can use a binding even if WHERE never mentions it.
+                for triple in template {
+                    for term in [&triple.subject, &triple.object] {
+                        if let TermPattern::Variable(v) = term {
+                            template_variables.insert(v.clone());
+                        }
+                    }
+                    if let NamedNodePattern::Variable(v) = &triple.predicate {
+                        template_variables.insert(v.clone());
+                    }
+                }
+                pattern
             }
-            // spareval passes a substitution into a subquery only when the
-            // subquery projects it. Keep the original public SELECT columns.
-            project_bindings(pattern, &substitutions);
+        };
+        let mut visible = HashSet::new();
+        if is_select {
+            pattern.on_in_scope_variable(|v| {
+                visible.insert(v.clone());
+            });
+        }
+        for (name, term) in bindings {
+            // Preserve support for sigils in binding keys.
+            let Ok(variable) = Variable::new(name.trim_start_matches(['?', '$'])) else {
+                continue;
+            };
+            // Find variables in parsed patterns and expressions. An unused binding
+            // must never affect term conversion, projections, or join compatibility.
+            let used = project_binding(pattern, &variable);
+            if !used && !template_variables.contains(&variable) {
+                continue;
+            }
+            if is_select && !visible.contains(&variable) {
+                hidden.push(variable.as_str().to_owned());
+            }
+            substitutions.push((
+                variable,
+                term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?,
+            ));
         }
         Ok(Self {
             substitutions,
@@ -76,34 +101,48 @@ impl InitBindings {
     }
 }
 
-fn project_bindings(pattern: &mut GraphPattern, bindings: &[(Variable, Term)]) {
+/// Report whether scope uses the binding, and pass it through projections that
+/// would otherwise prevent spareval from binding it in their inner patterns.
+fn project_binding(pattern: &mut GraphPattern, variable: &Variable) -> bool {
     use GraphPattern::*;
     match pattern {
         Project { inner, variables } => {
-            for (v, _) in bindings {
-                if !variables.contains(v) {
-                    variables.push(v.clone());
+            let used = project_binding(inner, variable);
+            if variables.contains(variable) {
+                true
+            } else {
+                if used {
+                    variables.push(variable.clone());
                 }
+                used
             }
-            project_bindings(inner, bindings);
+        }
+        Minus { left, right } if disjoint_projections(left, right) => {
+            // MINUS cannot remove a row when its operands project disjoint
+            // names. Apply this before adding bindings to either projection.
+            let left = std::mem::replace(left, Box::new(Bgp { patterns: vec![] }));
+            *pattern = *left;
+            project_binding(pattern, variable)
         }
         Join { left, right }
         | Union { left, right }
         | Minus { left, right }
         | Lateral { left, right } => {
-            project_bindings(left, bindings);
-            project_bindings(right, bindings);
+            let left_uses = project_binding(left, variable);
+            let right_uses = project_binding(right, variable);
+            left_uses || right_uses
         }
         LeftJoin {
             left,
             right,
             expression,
         } => {
-            project_bindings(left, bindings);
-            project_bindings(right, bindings);
-            if let Some(expr) = expression {
-                project_in_expression(expr, bindings);
-            }
+            let left_uses = project_binding(left, variable);
+            let right_uses = project_binding(right, variable);
+            let expression_uses = expression
+                .as_mut()
+                .is_some_and(|e| project_in_expression(e, variable));
+            left_uses || right_uses || expression_uses
         }
         Filter { inner, expr }
         | Extend {
@@ -111,40 +150,70 @@ fn project_bindings(pattern: &mut GraphPattern, bindings: &[(Variable, Term)]) {
             expression: expr,
             ..
         } => {
-            project_bindings(inner, bindings);
-            project_in_expression(expr, bindings);
+            let inner_uses = project_binding(inner, variable);
+            let expression_uses = project_in_expression(expr, variable);
+            inner_uses
+                || expression_uses
+                || matches!(pattern, Extend { variable: target, .. } if target == variable)
         }
         OrderBy { inner, expression } => {
-            project_bindings(inner, bindings);
+            let mut used = project_binding(inner, variable);
             for order in expression {
                 let (OrderExpression::Asc(expr) | OrderExpression::Desc(expr)) = order;
-                project_in_expression(expr, bindings);
+                used |= project_in_expression(expr, variable);
             }
+            used
         }
         Group {
-            inner, aggregates, ..
+            inner,
+            variables,
+            aggregates,
         } => {
-            project_bindings(inner, bindings);
-            for (_, agg) in aggregates {
-                if let AggregateExpression::FunctionCall { expr, .. } = agg {
-                    project_in_expression(expr, bindings);
+            let mut used = project_binding(inner, variable) || variables.contains(variable);
+            for (target, aggregate) in aggregates {
+                used |= target == variable;
+                if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
+                    used |= project_in_expression(expr, variable);
                 }
             }
+            used
         }
-        Graph { inner, .. }
-        | Distinct { inner }
-        | Reduced { inner }
-        | Slice { inner, .. }
-        | Service { inner, .. } => project_bindings(inner, bindings),
-        Bgp { .. } | Path { .. } | Values { .. } => {}
+        Graph { inner, name } | Service { inner, name, .. } => {
+            project_binding(inner, variable)
+                || matches!(name, NamedNodePattern::Variable(name) if name == variable)
+        }
+        Distinct { inner } | Reduced { inner } | Slice { inner, .. } => {
+            project_binding(inner, variable)
+        }
+        Bgp { .. } | Path { .. } | Values { .. } => {
+            let mut used = false;
+            pattern.on_in_scope_variable(|v| used |= v == variable);
+            used
+        }
     }
 }
 
-// EXISTS and NOT EXISTS embed graph patterns anywhere an expression is valid.
-fn project_in_expression(expr: &mut Expression, bindings: &[(Variable, Term)]) {
+fn disjoint_projections(left: &GraphPattern, right: &GraphPattern) -> bool {
+    fn projected_variables(pattern: &GraphPattern) -> Option<&[Variable]> {
+        match pattern {
+            GraphPattern::Project { variables, .. } => Some(variables),
+            GraphPattern::Distinct { inner }
+            | GraphPattern::Reduced { inner }
+            | GraphPattern::Slice { inner, .. } => projected_variables(inner),
+            _ => None,
+        }
+    }
+    match (projected_variables(left), projected_variables(right)) {
+        (Some(left), Some(right)) => left.iter().all(|name| !right.contains(name)),
+        _ => false,
+    }
+}
+
+// EXISTS and NOT EXISTS can embed graph patterns anywhere an expression is valid.
+fn project_in_expression(expr: &mut Expression, variable: &Variable) -> bool {
     use Expression::*;
     match expr {
-        Exists(pattern) => project_bindings(pattern, bindings),
+        Exists(pattern) => project_binding(pattern, variable),
         Or(a, b)
         | And(a, b)
         | Equal(a, b)
@@ -157,26 +226,33 @@ fn project_in_expression(expr: &mut Expression, bindings: &[(Variable, Term)]) {
         | Subtract(a, b)
         | Multiply(a, b)
         | Divide(a, b) => {
-            project_in_expression(a, bindings);
-            project_in_expression(b, bindings);
+            let left_uses = project_in_expression(a, variable);
+            let right_uses = project_in_expression(b, variable);
+            left_uses || right_uses
         }
         In(a, args) => {
-            project_in_expression(a, bindings);
-            for e in args {
-                project_in_expression(e, bindings);
+            let mut used = project_in_expression(a, variable);
+            for arg in args {
+                used |= project_in_expression(arg, variable);
             }
+            used
         }
-        UnaryPlus(a) | UnaryMinus(a) | Not(a) => project_in_expression(a, bindings),
+        UnaryPlus(a) | UnaryMinus(a) | Not(a) => project_in_expression(a, variable),
         If(a, b, c) => {
-            for e in [a, b, c] {
-                project_in_expression(e, bindings);
+            let mut used = false;
+            for arg in [a, b, c] {
+                used |= project_in_expression(arg, variable);
             }
+            used
         }
         Coalesce(args) | FunctionCall(_, args) => {
-            for e in args {
-                project_in_expression(e, bindings);
+            let mut used = false;
+            for arg in args {
+                used |= project_in_expression(arg, variable);
             }
+            used
         }
-        NamedNode(_) | Literal(_) | Variable(_) | Bound(_) => {}
+        Variable(v) | Bound(v) => v == variable,
+        NamedNode(_) | Literal(_) => false,
     }
 }

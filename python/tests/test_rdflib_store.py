@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from rdflib import Dataset, Graph, Literal, URIRef
-from rdflib.namespace import OWL
+from rdflib.namespace import OWL, RDF
 
 from ontoenv import (
     OntoEnv,
@@ -510,6 +510,52 @@ def test_view_pickle_round_trip(tmp_path: Path, temporary: bool, kind: str) -> N
         restored.remove((None, None, None))
 
 
+@pytest.mark.parametrize("through_snapshot", [False, True])
+def test_aliased_closure_pickle_preserves_projected_graph(
+    persistent_env: OntoEnv, tmp_path: Path, through_snapshot: bool
+) -> None:
+    source = tmp_path / "aliased.ttl"
+    source.write_text(
+        "<urn:root> a <http://www.w3.org/2002/07/owl#Ontology> .\n"
+        "<urn:subject> <urn:predicate> <urn:alias> .\n"
+    )
+    persistent_env.add(str(source))
+    persistent_env.add_alias("urn:alias", "urn:root")
+    if through_snapshot:
+        with persistent_env.snapshot() as snapshot:
+            view, members = snapshot.view_closure("urn:alias")
+    else:
+        view, members = persistent_env.get_closure("urn:alias")
+
+    restored = pickle.loads(pickle.dumps(view))
+    assert members == ["urn:root"]
+    assert len(view) == len(restored) == 2
+    assert set(view) == set(restored)
+    for graph in (view, restored):
+        assert graph.query("ASK FROM <urn:alias> { ?s ?p ?o }").askAnswer
+        assert graph.query("ASK { GRAPH <urn:alias> { ?s ?p ?o } }").askAnswer
+        assert not graph.query("ASK FROM <urn:root> { ?s ?p ?o }").askAnswer
+
+
+def test_managed_closure_exposes_synthesized_terms(tmp_path: Path) -> None:
+    source = tmp_path / "undeclared.ttl"
+    source.write_text("<urn:subject> <urn:predicate> 1 .")
+    with OntoEnv(
+        path=tmp_path / "env", recreate=True, offline=True, require_ontology_names=False
+    ) as env:
+        root = URIRef(env.add(str(source)))
+        view, _ = env.get_closure(str(root))
+        declaration = (root, RDF.type, OWL.Ontology)
+        assert declaration in view
+        assert list(view.triples((root, None, None))) == [declaration]
+        assert list(view.triples((None, RDF.type, OWL.Ontology))) == [declaration]
+        assert declaration in set(view)
+        serialized = Graph().parse(data=view.serialize(), format="turtle")
+        assert set(serialized) == set(view)
+        restored = pickle.loads(pickle.dumps(view))
+        assert set(restored) == set(view)
+
+
 @pytest.mark.parametrize("temporary", [False, True])
 @pytest.mark.parametrize("kind", ["closure", "union"])
 def test_views_are_real_rdflib_graphs(tmp_path: Path, temporary: bool, kind: str) -> None:
@@ -695,6 +741,31 @@ def test_query_init_bindings_follow_rdflib(tmp_path: Path, temporary: bool, targ
         )
         assert [row.o for row in result] == [URIRef("urn:dep#y")]
 
+        minus = """
+            SELECT ?s WHERE {
+              { SELECT ?s WHERE { VALUES ?s { <urn:left> } } }
+              MINUS { { SELECT ?t WHERE { VALUES ?t { <urn:right> } } } }
+              FILTER(STRLEN("?unused") > 0)
+            }
+        """
+        expected = [(URIRef("urn:left"),)]
+        assert list(Graph().query(minus, initBindings={"unused": dep_x})) == expected
+        assert list(graph.query(minus, initBindings={"unused": dep_x})) == expected
+        assert list(graph.query(minus, initBindings={"unused": URIRef("relative")})) == expected
+        # A binding used within both subqueries is still local to them when
+        # their projections omit it.
+        left = "VALUES (?s ?seed) { (<urn:left> <urn:seed>) }"
+        right = "VALUES (?t ?seed) { (<urn:right> <urn:seed>) }"
+        bound_minus = minus.replace("VALUES ?s { <urn:left> }", left).replace(
+            "VALUES ?t { <urn:right> }", right
+        )
+        seed = {"seed": URIRef("urn:seed")}
+        assert list(Graph().query(bound_minus, initBindings=seed)) == expected
+        assert list(graph.query(bound_minus, initBindings=seed)) == expected
+        assert list(graph.query(bound_minus, initBindings={"seed": dep_x})) == []
+        shared = bound_minus.replace("?t", "?s").replace("<urn:right>", "<urn:left>")
+        assert list(graph.query(shared, initBindings=seed)) == []
+
         # Bindings for variables the query never mentions are ignored.
         result = graph.query(
             f"SELECT ?o WHERE {{ {default_union} }}",
@@ -745,10 +816,12 @@ def test_prepared_queries_respect_graph_scope(tmp_path: Path, temporary: bool, t
         for query, expected_answer in scoped_queries:
             assert graph.query(query).askAnswer is expected_answer
             assert graph.query(prepareQuery(query)).askAnswer is expected_answer
-        relative = prepareQuery(
-            "SELECT (<dep> AS ?o) WHERE {}", base="https://example.org/"
-        )
-        assert list(graph.query(relative)) == [(URIRef("https://example.org/dep"),)]
+        relative = "SELECT (<dep> AS ?o) WHERE {}"
+        base = "https://example.org/"
+        assert list(graph.query(relative, base=base)) == [(URIRef(base + "dep"),)]
+        assert list(graph.query(prepareQuery(relative, base=base))) == [(URIRef(base + "dep"),)]
+        explicit = "BASE <https://explicit.example/> " + relative
+        assert list(graph.query(explicit, base=base)) == [(URIRef("https://explicit.example/dep"),)]
         assert set(graph.query(prepared, initNs={"dep": "urn:other#"})) == set(expected)
     finally:
         env.close()

@@ -1538,6 +1538,15 @@ fn snapshot_term_id(snapshot: &Snapshot, term: &Term) -> Option<u64> {
     snapshot.file().term_id(&term_to_decoded_term(term))
 }
 
+/// A closure patch can reference terms interned in the snapshot's overflow table.
+fn view_term_id(snapshot: &Snapshot, patched: bool, term: &Term) -> Option<u64> {
+    if patched {
+        Some(snapshot.file().intern_decoded(&term_to_decoded_term(term)))
+    } else {
+        snapshot_term_id(snapshot, term)
+    }
+}
+
 /// Physical gids backing the given logical graph names.
 fn gids_for_names(snapshot: &Snapshot, graph_names: &[String]) -> Vec<u64> {
     let mut gids = Vec::new();
@@ -1835,6 +1844,18 @@ fn query_results_to_python(
             Ok(py_result.unbind())
         }
     }
+}
+
+fn parse_store_query(query: &str, base: Option<&str>) -> PyResult<spargebra::Query> {
+    let mut parser = SparqlParser::new();
+    if let Some(base) = base {
+        parser = parser
+            .with_base_iri(base)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    }
+    parser
+        .parse_query(query)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 
 macro_rules! apply_query_graph_selection {
@@ -2627,9 +2648,8 @@ impl PyRdfLibStoreBackend {
                     .map(|p| p.into_any())
                 };
 
-                // Resolve bound terms to ids once; any bound-but-absent term
-                // means the result is empty.
-                let resolve = |t: &Term| snapshot_term_id(snapshot, t);
+                // Closure patches can add terms outside the on-disk dictionary.
+                let resolve = |term: &Term| view_term_id(snapshot, patch.is_some(), term);
                 let subject_id = match subject.as_ref() {
                     Some(v) => match resolve(&subject_to_term(v)) {
                         Some(id) => Some(id),
@@ -2866,17 +2886,7 @@ impl PyRdfLibStoreBackend {
             RdfLibStoreBackend::EnvSnapshotRdf5d {
                 snapshot, patch, ..
             } => {
-                // Resolve terms in the snapshot's id space. When a closure
-                // patch is present, use `intern_decoded` so ids match the
-                // patch's (which may reference overflow ids, e.g. a root IRI
-                // absent from the data dictionary that the patch adds).
-                let resolve = |t: &Term| -> Option<u64> {
-                    if patch.is_some() {
-                        Some(snapshot.file().intern_decoded(&term_to_decoded_term(t)))
-                    } else {
-                        snapshot_term_id(snapshot, t)
-                    }
-                };
+                let resolve = |term: &Term| view_term_id(snapshot, patch.is_some(), term);
                 let Some(s_id) = resolve(&subject_to_term(&subject)) else {
                     return Ok(false);
                 };
@@ -2924,10 +2934,9 @@ impl PyRdfLibStoreBackend {
         query: &str,
         init_bindings: Option<HashMap<String, Py<PyAny>>>,
         query_graph: Option<&Bound<'_, PyAny>>,
+        base: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
-        let mut parsed = SparqlParser::new()
-            .parse_query(query)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let mut parsed = parse_store_query(query, base)?;
         let bindings = InitBindings::new(py, &mut parsed, init_bindings)?;
         let evaluator = bindings.evaluator();
         let backend = self.backend_handle();
@@ -3108,10 +3117,9 @@ impl PyRdfLibStoreBackend {
         query: &str,
         graph_names: Vec<String>,
         init_bindings: Option<HashMap<String, Py<PyAny>>>,
+        base: Option<&str>,
     ) -> PyResult<Py<PyAny>> {
-        let mut parsed = SparqlParser::new()
-            .parse_query(query)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let mut parsed = parse_store_query(query, base)?;
         let bindings = InitBindings::new(py, &mut parsed, init_bindings)?;
         let evaluator = bindings.evaluator();
         let backend = self.backend_handle();
@@ -3581,7 +3589,10 @@ fn cached_snapshot_terms(
         if slot.is_some() {
             continue;
         }
-        let decoded = snapshot.file().decoded_term(id).map_err(r5error_to_pyerr)?;
+        let decoded = snapshot
+            .file()
+            .externalize_id(id)
+            .map_err(r5error_to_pyerr)?;
         let term = decoded_term_to_python_with(py, ctors, decoded)?.unbind();
         let mut cache = term_cache.lock_py(py).unwrap();
         *slot = Some(cache.entry(id).or_insert(term).clone_ref(py));
