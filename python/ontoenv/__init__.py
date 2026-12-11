@@ -1,7 +1,7 @@
 """Python package shim for the ontoenv extension."""
 
 # These symbols come from the Rust extension module built via maturin.
-from ontoenv._native import (  # type: ignore[attr-defined]
+from ontoenv._native import (
     CatalogRecoveryError,
     UnresolvedImportError,
     ExternalStoreChangedError,
@@ -14,7 +14,7 @@ from ontoenv._native import (  # type: ignore[attr-defined]
     run_cli,
     version,
 )
-from ontoenv import _native as _ext  # type: ignore[attr-defined]
+from ontoenv import _native as _ext
 from ontoenv.rdflib_store import (
     OntoEnvStore,
     ViewGraph,

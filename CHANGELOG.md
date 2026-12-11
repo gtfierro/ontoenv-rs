@@ -16,6 +16,11 @@ All notable changes to this project are documented here. Releases follow [Semant
 - Prepared queries (`rdflib.plugins.sparql.prepareQuery`) on views and
   datasets are evaluated by rdflib's SPARQL engine instead of failing with a
   parse error.
+- The package now ships its type information (`ontoenv/_native.pyi` and
+  `py.typed`); previously the stub was not included in the wheel. The stub
+  no longer describes `ViewGraph` as a non-`Graph` class with a `dict`
+  `namespaces`, so `view.namespaces()` type-checks.
+- `OntoEnv.is_canonical_iri()` is exposed in Python, as the stub documented.
 
 ## [0.7.0-rc.2] — 2026-11-21
 

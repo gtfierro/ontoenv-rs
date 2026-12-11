@@ -30,7 +30,7 @@ from rdflib.graph import DATASET_DEFAULT_GRAPH_ID
 from rdflib.paths import Path as RdflibPath
 from rdflib.query import Result
 from rdflib.store import NO_STORE, VALID_STORE, Store
-from rdflib.term import Identifier
+from rdflib.term import Identifier, Node
 
 from ontoenv._native import _RdfLibStoreBackend
 
@@ -279,7 +279,7 @@ class OntoEnvStore(_PrefixTable, Store):
         store.refresh_from_env(env, mode=mode)
         return store
 
-    def open(self, configuration: str | None, create: bool = False) -> int:
+    def open(self, configuration: str | tuple[str, str] | None, create: bool = False) -> int:
         return VALID_STORE
 
     def close(self, commit_pending_transaction: bool = False) -> None:
@@ -362,7 +362,7 @@ class OntoEnvStore(_PrefixTable, Store):
 
     def add(
         self,
-        triple: tuple[Identifier, Identifier, Identifier],
+        triple: tuple[Node, Node, Node],
         context: Any,
         quoted: bool = False,
     ) -> None:
@@ -371,14 +371,14 @@ class OntoEnvStore(_PrefixTable, Store):
 
     def addN(
         self,
-        quads: Iterable[tuple[Identifier, Identifier, Identifier, Any]],
+        quads: Iterable[tuple[Node, Node, Node, Any]],
     ) -> None:
         for subject, predicate, obj, context in quads:
             self.add((subject, predicate, obj), context)
 
     def remove(
         self,
-        triple_pattern: tuple[Identifier | None, Identifier | None, Identifier | None],
+        triple_pattern: tuple[Node | None, Node | None, Node | None],
         context: Any | None = None,
     ) -> None:
         subject, predicate, obj = triple_pattern
@@ -386,7 +386,7 @@ class OntoEnvStore(_PrefixTable, Store):
 
     def triples(
         self,
-        triple_pattern: tuple[Identifier | None, Identifier | None, Identifier | None],
+        triple_pattern: tuple[Node | None, Node | None, Node | None],
         context: Any | None = None,
     ) -> Generator[
         tuple[
@@ -414,8 +414,8 @@ class OntoEnvStore(_PrefixTable, Store):
 
     def contexts(
         self,
-        triple: tuple[Identifier, Identifier, Identifier] | None = None,
-    ) -> Generator[Any | None, None, None]:
+        triple: tuple[Node, Node, Node] | None = None,
+    ) -> Generator[Any, None, None]:
         if triple is None:
             values = self._backend.contexts(None, None, None)
             if self._snapshot_owner is not None:
@@ -544,7 +544,7 @@ class _ViewStore(_PrefixTable, Store):
         self._scope = scope
         self._init_prefixes()
 
-    def open(self, configuration: str | None, create: bool = False) -> int:
+    def open(self, configuration: str | tuple[str, str] | None, create: bool = False) -> int:
         return VALID_STORE
 
     def close(self, commit_pending_transaction: bool = False) -> None:
@@ -671,6 +671,7 @@ class ViewGraph(Graph):
     ):
         store = _ViewStore(backend, scope)
         super().__init__(store=store, bind_namespaces="none")
+        self._view_store = store
         self._backend = backend
         self._scope = scope
         for prefix, namespace in (namespaces or {}).items():
@@ -694,7 +695,7 @@ class ViewGraph(Graph):
         return super().triples((triple, predicate, obj))
 
     def __contains__(self, triple: Any) -> bool:
-        return self.store.contains(triple)
+        return self._view_store.contains(triple)
 
     # -- fast scoped accessors (fall back to rdflib for paths) --
 

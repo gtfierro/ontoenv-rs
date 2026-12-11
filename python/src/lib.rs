@@ -6151,6 +6151,15 @@ impl OntoEnv {
         Ok(names)
     }
 
+    /// Check if an IRI is a canonical ontology name (not an alias).
+    fn is_canonical_iri(&self, iri: &str) -> PyResult<bool> {
+        let guard = self.inner.lock_detached().unwrap();
+        let env = guard
+            .as_ref()
+            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyValueError, _>("OntoEnv is closed"))?;
+        Ok(env.is_canonical_iri(iri))
+    }
+
     /// Return a read-only store-backed Dataset view of the environment.
     fn get_dataset(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.build_dataset(py, "auto", None)
