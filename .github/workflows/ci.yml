@@ -1,18 +1,56 @@
 name: Tests
 
 on:
+  # Pull requests cover other branches; pushing a PR branch would otherwise
+  # run every job twice. Run any branch by hand with workflow_dispatch.
   push:
     branches:
-      - '**'
+      - main
   pull_request:
     branches:
       - '**'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Verify workspace versions
+        run: python version --check
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      # Lint output does not depend on the platform, and --all-features
+      # compiles RocksDB, so lint once here rather than in every OS build.
+      - name: Lint Rust workspace
+        shell: bash
+        run: PYO3_PYTHON="$(uv python find)" cargo clippy --workspace --all-targets --all-features -- -D warnings
+
   build-and-test:
     name: ${{ matrix.os }} build
     runs-on: ${{ matrix.os }}
@@ -31,26 +69,19 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: "3.12"
 
-      - name: Verify workspace versions
-        run: python version --check
-
       - name: Export uv Python for PyO3
         shell: bash
         run: echo "PYO3_PYTHON=$(uv python find)" >> "$GITHUB_ENV"
-
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-
-      - name: Lint Rust workspace
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-        env:
-          PYO3_PYTHON: ${{ env.PYO3_PYTHON }}
 
       - name: Install system dependencies
         if: runner.os == 'Linux'
@@ -61,10 +92,6 @@ jobs:
           sudo rm -f /etc/apt/sources.list.d/google-chrome.list /etc/apt/sources.list.d/microsoft-prod.list
           sudo apt-get update
           sudo apt-get install -y libssl-dev
-
-      - name: Clean build cache
-        run: cargo clean
-        shell: bash
 
       - name: Build Rust workspace
         run: cargo build --workspace --release
@@ -109,6 +136,9 @@ jobs:
       - uses: actions/checkout@v5
       # Exercise the default publication path at the workspace compiler floor.
       - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test snapshot transactions, recovery and concurrent processes
         run: cargo test -p ontoenv --locked --release --lib --test test_snapshots --test test_concurrency --test test_managed_storage --test test_graph_io_capabilities
       - name: Repeat Windows concurrent publication stress
@@ -128,11 +158,41 @@ jobs:
         with:
           submodules: true
       - uses: dtolnay/rust-toolchain@1.88
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check workspace at the documented MSRV
         run: cargo check --workspace --locked
 
+  python-wheel:
+    name: Python wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.11"
+      # The extension targets the stable ABI (abi3-py311), so one wheel
+      # serves every supported Python version.
+      - name: Build abi3 wheel
+        working-directory: python
+        run: uv run --group dev maturin build --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheel
+          path: python/dist/*.whl
+          retention-days: 1
+
   python-compat:
     name: Python ${{ matrix.python }}
+    needs: python-wheel
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -142,17 +202,26 @@ jobs:
       - uses: actions/checkout@v5
         with:
           submodules: true
-      - uses: dtolnay/rust-toolchain@stable
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
           python-version: ${{ matrix.python }}
-      - name: Build and install bindings
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-wheel
+          path: python/dist
+      # Remove the source package so every import, including those of test
+      # subprocesses started in this directory, loads the installed wheel.
+      - name: Install test dependencies and the built wheel
         working-directory: python
-        run: uv run --group dev maturin develop --release
+        shell: bash
+        run: |
+          uv sync --group dev --no-install-project
+          uv pip install dist/*.whl
+          rm -rf ontoenv
       - name: Run Python tests
         working-directory: python
-        run: uv run --group dev pytest -q
+        run: uv run --no-sync pytest -q
 
   upgrade:
     name: Upgrade from 0.5.5
@@ -162,6 +231,9 @@ jobs:
         with:
           submodules: true
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
@@ -193,6 +265,9 @@ jobs:
           python3 -m unittest discover -s .github/scripts -p 'test_stage_pages.py'
           node .github/scripts/test_version_switcher.cjs
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
