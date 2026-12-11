@@ -4,7 +4,7 @@ All notable changes to this project are documented here. Releases follow [Semant
 
 ---
 
-## [Unreleased]
+## [0.7.0-rc.3] — 2026-12-11
 
 ### Changed
 
