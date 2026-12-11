@@ -23,10 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.docs-url.outputs.url }}
+  build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -132,6 +129,16 @@ jobs:
         with:
           path: docs/_build/pages
 
+  # Deploy in its own job so the Pages artifact is finalized before
+  # actions/deploy-pages looks it up; in a single job the lookup raced the
+  # upload and failed with "No artifacts named github-pages".
+  deploy:
+    needs: build
+    environment:
+      name: github-pages
+      url: ${{ steps.docs-url.outputs.url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
