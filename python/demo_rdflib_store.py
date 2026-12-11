@@ -20,8 +20,8 @@ brick_name = env.add("../brick/Brick.ttl")
 env.update()
 env.flush()
 
-# Build a read-only rdflib.Dataset view backed directly by .ontoenv/store.r5tu
-# when possible.
+# Build a read-only rdflib.Dataset view backed directly by the published
+# rdf5d snapshot of this persistent environment.
 dataset = env.get_dataset()
 print("dataset backend", dataset.store._backend.backend_kind())
 

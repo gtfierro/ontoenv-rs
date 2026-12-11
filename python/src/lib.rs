@@ -1586,8 +1586,6 @@ enum RdfLibStoreBackend {
         dataset: Arc<OxDataset>,
     },
     EnvSnapshotRdf5d {
-        #[allow(dead_code)]
-        store_path: PathBuf,
         snapshot: Arc<Snapshot>,
         /// Immutable catalog selection. None is reserved for legacy file adapters.
         scope: Option<Arc<Vec<String>>>,
@@ -2275,22 +2273,6 @@ impl PyRdfLibStoreBackend {
 
         self.rebind(RdfLibStoreBackend::EnvSnapshotMaterialized {
             dataset: Arc::new(dataset),
-        });
-        Ok(())
-    }
-
-    /// Bind this store to an mmap-backed, zero-copy [`Snapshot`] opened from
-    /// `store_path` (typically `.ontoenv/store.r5tu`).
-    fn bind_rdf5d_snapshot(&self, store_path: &str) -> PyResult<()> {
-        let snapshot = Snapshot::open(Path::new(store_path)).map_err(r5error_to_pyerr)?;
-        // Eagerly build permutation indexes so the cost is paid once at bind
-        // time, not billed to the first query of each pattern shape.
-        snapshot.build_indexes();
-        self.rebind(RdfLibStoreBackend::EnvSnapshotRdf5d {
-            store_path: PathBuf::from(store_path),
-            snapshot: Arc::new(snapshot),
-            scope: None,
-            patch: None,
         });
         Ok(())
     }
@@ -3410,11 +3392,7 @@ impl PyRdfLibStoreBackend {
     ) -> PyResult<Option<PyRdfLibStoreBackend>> {
         let backend = self.backend_handle();
         match &backend {
-            RdfLibStoreBackend::EnvSnapshotRdf5d {
-                snapshot,
-                store_path,
-                ..
-            } => {
+            RdfLibStoreBackend::EnvSnapshotRdf5d { snapshot, .. } => {
                 let patch = rdf5d::ClosurePatch::build(
                     snapshot,
                     &config.root_iri,
@@ -3425,7 +3403,6 @@ impl PyRdfLibStoreBackend {
                 .map_err(r5error_to_pyerr)?;
                 Ok(Some(PyRdfLibStoreBackend::from_backend(
                     RdfLibStoreBackend::EnvSnapshotRdf5d {
-                        store_path: store_path.clone(),
                         snapshot: snapshot.clone(),
                         scope: Some(Arc::new(config.closure_iris.clone())),
                         patch: Some(patch),
@@ -3913,34 +3890,6 @@ impl OntoEnv {
         Ok(dataset_from_env.call((), Some(&kwargs))?.unbind())
     }
 
-    fn current_snapshot_store_path(&self) -> PyResult<Option<PathBuf>> {
-        let inner = self.inner.clone();
-        let guard = inner.lock_detached().unwrap();
-        let env = guard
-            .as_ref()
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyValueError, _>("OntoEnv is closed"))?;
-        Ok(env.store_path().map(PathBuf::from))
-    }
-
-    fn build_cached_view_dataset(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if self._published_snapshot()?.is_some() {
-            return self.build_dataset(py, "auto", None);
-        }
-        let Some(store_path) = self.current_snapshot_store_path()? else {
-            return self.build_dataset(py, "auto", None);
-        };
-
-        let rdflib = py.import("rdflib")?;
-        let rdflib_store = py.import("ontoenv.rdflib_store")?;
-        let store = rdflib_store.getattr("OntoEnvStore")?.call0()?;
-        let store_path = store_path.to_string_lossy();
-        store
-            .getattr("_backend")?
-            .call_method1("bind_rdf5d_snapshot", (store_path.as_ref(),))?;
-        store.setattr("_env_mode", "rdf5d")?;
-        Ok(rdflib.getattr("Dataset")?.call1((store,))?.unbind())
-    }
-
     /// Apply `f` to the user-declared namespace bindings and persist them.
     fn update_bound_namespaces<F>(&self, f: F) -> PyResult<bool>
     where
@@ -4012,7 +3961,6 @@ impl OntoEnv {
             (cache.generation, dataset.clone_ref(py))
         };
 
-        let snapshot_store_path = self.current_snapshot_store_path()?;
         let rdflib_store = py.import("ontoenv.rdflib_store")?;
         let store_type = rdflib_store.getattr("OntoEnvStore")?;
         let dataset_bound = dataset.bind(py);
@@ -4022,23 +3970,15 @@ impl OntoEnv {
                 "cached get_graph Dataset is not backed by OntoEnvStore",
             ));
         }
-        if let Some(store_path) = snapshot_store_path {
-            let store_path = store_path.to_string_lossy();
-            store
-                .getattr("_backend")?
-                .call_method1("bind_rdf5d_snapshot", (store_path.as_ref(),))?;
-            store.setattr("_env_mode", "rdf5d")?;
-        } else {
-            let env_obj = Py::new(
-                py,
-                OntoEnv {
-                    inner: self.inner.clone(),
-                    cache: self.cache.clone(),
-                    read_only: self.read_only,
-                },
-            )?;
-            store.call_method1("refresh_from_env", (env_obj,))?;
-        }
+        let env_obj = Py::new(
+            py,
+            OntoEnv {
+                inner: self.inner.clone(),
+                cache: self.cache.clone(),
+                read_only: self.read_only,
+            },
+        )?;
+        store.call_method1("refresh_from_env", (env_obj,))?;
 
         let mut cache = self.cache.lock_detached().unwrap();
         if cache.generation == target_generation {
@@ -4076,7 +4016,7 @@ impl OntoEnv {
         }
 
         // Build outside the cache lock: dataset construction re-enters Python.
-        let dataset = self.build_cached_view_dataset(py)?;
+        let dataset = self.build_dataset(py, "auto", None)?;
 
         let mut cache = self.cache.lock_detached().unwrap();
         // Only install if no newer generation snuck in while we were building.
@@ -5813,7 +5753,7 @@ impl OntoEnv {
         remove_owl_imports: bool,
         rewrite_sh_prefixes: bool,
     ) -> PyResult<(Py<PyAny>, Vec<String>)> {
-        let (requested_root, root_id, closure, names, namespaces, has_rdf5d_snapshot, published) = {
+        let (requested_root, root_id, closure, names, namespaces, published) = {
             let iri = NamedNode::new(uri)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
             let inner = self.inner.clone();
@@ -5838,27 +5778,11 @@ impl OntoEnv {
             let namespaces = env
                 .get_namespaces_for_graphs(&closure)
                 .map_err(anyhow_to_pyerr)?;
-            let has_rdf5d_snapshot = env.snapshot().is_some()
-                || env.store_path().is_some_and(|path| {
-                    path.file_name().is_some_and(|name| name == "store.r5tu") && path.is_file()
-                });
-            (
-                iri,
-                graphid,
-                closure,
-                names,
-                namespaces,
-                has_rdf5d_snapshot,
-                env.snapshot(),
-            )
+            (iri, graphid, closure, names, namespaces, env.snapshot())
         };
 
-        if has_rdf5d_snapshot {
-            let dataset = if let Some(inner) = published {
-                snapshots::PyEnvironmentSnapshot::new(inner).view_dataset(py, None)?
-            } else {
-                self.cached_view_dataset(py)?
-            };
+        if let Some(inner) = published {
+            let dataset = snapshots::PyEnvironmentSnapshot::new(inner).view_dataset(py, None)?;
             let config = ClosureViewConfig {
                 root_iri: requested_root.as_str().to_string(),
                 closure_iris: names.clone(),

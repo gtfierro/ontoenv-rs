@@ -299,8 +299,8 @@ normal `rdflib.Graph` and `rdflib.Dataset` objects, but executes SPARQL through 
 backend instead of rdflib's Python query engine.
 
 Use ``env.get_dataset()`` to get a read-only ``rdflib.Dataset`` view of the env.
-It uses the zero-copy ``rdf5d`` snapshot when a persistent ``.ontoenv/store.r5tu``
-exists and otherwise falls back to an in-memory view. Use ``env.copy_dataset()`` when
+For a persistent environment it is a zero-copy view of the selected published
+version; temporary and ``graph_store=`` environments fall back to an in-memory view. Use ``env.copy_dataset()`` when
 you need a mutable in-memory dataset.
 
 ```python

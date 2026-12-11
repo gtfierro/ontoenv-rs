@@ -131,7 +131,6 @@ impl PyEnvironmentSnapshot {
             .collect();
         Ok(PyRdfLibStoreBackend::from_backend(
             RdfLibStoreBackend::EnvSnapshotRdf5d {
-                store_path: inner.config().root.join(".ontoenv-snapshots"),
                 snapshot: inner.rdf(),
                 scope: Some(Arc::new(names)),
                 patch: None,

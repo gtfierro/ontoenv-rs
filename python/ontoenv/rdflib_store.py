@@ -9,27 +9,26 @@ on an :class:`ontoenv.OntoEnv`, which delegates to :func:`dataset_from_env`.
 Two backend strategies are available:
 
 - ``rdf5d`` — zero-copy view backed by the selected immutable RDF5D
-  artifact. Fastest open and lowest memory. Requires a persistent local
-  env; not available for temporary envs or envs using a custom ``graph_store=``.
+  artifact of a managed persistent env. Fastest open and lowest memory; not
+  available for temporary envs or envs using a custom ``graph_store=``.
 - ``copy`` — materialize the env's quads into an in-memory ``OxDataset`` once.
   Works for every env kind. Snapshot is independent of the env after the copy.
 
-The ``auto`` mode picks ``rdf5d`` when a persistent snapshot file exists and
-falls back to ``copy`` otherwise.
+The ``auto`` mode picks ``rdf5d`` for managed persistent envs and falls back
+to ``copy`` otherwise.
 """
 
 from __future__ import annotations
 
 import warnings
 from collections.abc import Generator, Iterable, Iterator, Mapping
-from pathlib import Path
 from typing import Any, Literal
 
 from rdflib import Dataset, Graph, URIRef, plugin
 from rdflib.graph import DATASET_DEFAULT_GRAPH_ID
 from rdflib.paths import Path as RdflibPath
 from rdflib.query import Result
-from rdflib.store import NO_STORE, VALID_STORE, Store
+from rdflib.store import VALID_STORE, Store
 from rdflib.term import Identifier, Node
 
 from ontoenv._native import _RdfLibStoreBackend
@@ -89,25 +88,6 @@ def add_triples_to_graph(graph: Graph, triples: Iterable[tuple[Any, Any, Any]]) 
     add = graph.add
     for triple in triples:
         add(triple)
-
-
-def _snapshot_store_file(env: Any) -> Path | None:
-    store_dir = env.store_path()
-    if not store_dir:
-        return None
-    store_file = Path(store_dir) / "store.r5tu"
-    return store_file if store_file.is_file() else None
-
-
-def _require_snapshot_store_file(env: Any) -> Path:
-    store_file = _snapshot_store_file(env)
-    if store_file is None:
-        raise ValueError(
-            "backend='rdf5d' requires a persistent local OntoEnv backed by "
-            ".ontoenv/store.r5tu; temporary environments and graph_store-backed "
-            "environments must use backend='copy'"
-        )
-    return store_file
 
 
 def _copy_env_into_store(env: Any, store: "OntoEnvStore") -> None:
@@ -340,20 +320,12 @@ class OntoEnvStore(_PrefixTable, Store):
             self._bind_published(snapshot, "copy" if normalized_mode == "copy" else "rdf5d")
             return
         if normalized_mode == "rdf5d":
-            store_file = _require_snapshot_store_file(env)
-            self._backend.bind_rdf5d_snapshot(str(store_file))
-            self._env_mode = "rdf5d"
-        elif normalized_mode == "copy":
-            _copy_env_into_store(env, self)
-            self._env_mode = "copy"
-        else:
-            store_file = _snapshot_store_file(env)
-            if store_file is not None:
-                self._backend.bind_rdf5d_snapshot(str(store_file))
-                self._env_mode = "rdf5d"
-            else:
-                _copy_env_into_store(env, self)
-                self._env_mode = "copy"
+            raise ValueError(
+                "backend='rdf5d' requires a managed persistent OntoEnv; temporary "
+                "environments and graph_store-backed environments must use backend='copy'"
+            )
+        _copy_env_into_store(env, self)
+        self._env_mode = "copy"
 
         self._prefix_to_namespace.clear()
         self._namespace_to_prefix.clear()

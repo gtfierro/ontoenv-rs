@@ -1,7 +1,6 @@
 from pathlib import Path
 from typing import Any, Iterator, Optional, List, Union, Tuple, Dict, Literal
 from rdflib import Graph, Dataset
-from rdflib.query import Result
 
 from ontoenv.rdflib_store import ViewGraph
 
