@@ -1,7 +1,7 @@
 """Offline RDF5D grouped-read benchmark.
 
 Run after ``maturin develop --release`` from python/:
-    .venv/bin/python bench_grouped_reads.py --triples-per-graph 3000 --repeat 30
+    ../.venv/bin/python bench_grouped_reads.py --triples-per-graph 3000 --repeat 30
 
 The generated Turtle fixture has three import-linked named graphs, one unrelated
 graph, and a triple shared by all graphs. The fixed IRIs make query results

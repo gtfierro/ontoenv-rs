@@ -21,6 +21,8 @@ features = ["abi3", "cli"]
 # This tells maturin to put the compiled native module
 # INSIDE the 'ontoenv' package directory.
 module-name = "ontoenv._native"
+# Benchmark and profiling harnesses stay in the repository, not the sdist.
+exclude = [{ path = "benchmarks/**/*", format = "sdist" }]
 
 [build-system]
 requires = ["maturin>=1.5,<2.0"]

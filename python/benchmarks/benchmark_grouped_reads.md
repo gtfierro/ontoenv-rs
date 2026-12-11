@@ -12,7 +12,7 @@ Reproduce from `python/` on Linux:
 
 ```sh
 VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
-.venv/bin/python bench_grouped_reads.py --triples-per-graph 3000 --repeat 30
+../.venv/bin/python bench_grouped_reads.py --triples-per-graph 3000 --repeat 30
 ```
 
 For the baseline, build the extension from commit `c568665` before running the

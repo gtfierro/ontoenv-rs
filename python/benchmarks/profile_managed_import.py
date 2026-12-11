@@ -1,6 +1,6 @@
 """Linux/glibc diagnostic of initial import through the normal Python API.
 
-Usage: python -I python/profile_managed_import.py NEW_ROOT SOURCE_DIRECTORY
+Usage: python -I python/benchmarks/profile_managed_import.py NEW_ROOT SOURCE_DIRECTORY
 No readers or queries are created. Allocator trims are diagnostic only.
 """
 
@@ -31,7 +31,7 @@ def memory(phase):
 
 def main():
     native_path = Path(ontoenv._native.__file__).resolve()
-    if native_path.is_relative_to(Path(__file__).resolve().parents[1]):
+    if native_path.is_relative_to(Path(__file__).resolve().parents[2]):
         raise RuntimeError("Use python -I to profile the installed wheel, not the local extension")
     root = Path(sys.argv[1]).resolve()
     sources = Path(sys.argv[2]).resolve(strict=True)

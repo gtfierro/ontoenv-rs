@@ -23,7 +23,7 @@ the complete ``rdflib.Graph`` API is part of the requirement.
 Warm starts
 -----------
 
-``python/bench_catalog_warm_start.py`` adopts synthetic one-graph stores
+``python/benchmarks/bench_catalog_warm_start.py`` adopts synthetic one-graph stores
 holding 1 and 124,000 triples, then repeatedly reopens each catalog-backed
 environment.
 
@@ -32,7 +32,7 @@ development machine, and neither warm loop ever called ``get_graph``.
 
 .. code-block:: bash
 
-   cd python
+   cd python/benchmarks
    uv run python bench_catalog_warm_start.py
 
 The near-identical result is consistent with the intended boundary: warm-open
@@ -44,7 +44,7 @@ cost of later graph operations.
 Views versus copies
 -------------------
 
-``python/bench_rdflib_store.py`` loads Brick 1.4.4 and its imports closure
+``python/benchmarks/bench_rdflib_store.py`` loads Brick 1.4.4 and its imports closure
 (15 graphs, ~237k triples) and times the same operations across four
 ``rdflib``-compatible backends:
 
@@ -65,13 +65,13 @@ Views versus copies
 
 .. code-block:: bash
 
-   cd python
+   cd python/benchmarks
    uv run python bench_rdflib_store.py \
        --brick https://brickschema.org/schema/1.4.4/Brick.ttl \
        --repeat 3
 
    # Or point at a local file for offline runs:
-   uv run python bench_rdflib_store.py --brick ../brick/Brick.ttl
+   uv run python bench_rdflib_store.py --brick ../../brick/Brick.ttl
 
 Results
 -------

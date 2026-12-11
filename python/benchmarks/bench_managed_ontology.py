@@ -1,6 +1,6 @@
 """Offline diagnostic of the normal managed Python API, using real vocabularies.
 
-Run in a release-wheel environment: python -I python/bench_managed_ontology.py ROOT
+Run in a release-wheel environment: python -I python/benchmarks/bench_managed_ontology.py ROOT
 ROOT must not exist. Results are JSON; fixtures and retained generations stay in ROOT.
 This is a warm-cache diagnostic, not an SLO or a cold-storage benchmark.
 """
@@ -19,7 +19,7 @@ import ontoenv
 from ontoenv import OntoEnv
 from rdflib import Literal, URIRef
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 BRICK = "https://brickschema.org/schema/1.3/Brick"
 MODEL = "urn:review:building:0"
 REVISION = URIRef("urn:review:revision")

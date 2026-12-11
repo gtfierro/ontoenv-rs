@@ -24,7 +24,7 @@ import sys
 import tarfile
 from time import perf_counter
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]
 MODEL = "urn:review:building:0"
 QUERY = """SELECT (COUNT(*) AS ?n) WHERE {
   ?s a <https://brickschema.org/schema/Brick#Temperature_Sensor> ;
@@ -141,7 +141,7 @@ def build(args):
 
 
 def model_function():
-    return runpy.run_path(str(REPO / "python/bench_managed_ontology.py"))["model"]
+    return runpy.run_path(str(REPO / "python/benchmarks/bench_managed_ontology.py"))["model"]
 
 
 def prepare(args):
