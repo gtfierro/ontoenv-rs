@@ -4,7 +4,7 @@ use oxrdf::{Term, Variable};
 use pyo3::prelude::*;
 use spareval::{PreparedQuery, QueryEvaluator};
 use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
-use spargebra::term::{NamedNodePattern, TermPattern};
+use spargebra::term::{GroundTerm, NamedNodePattern, TermPattern};
 use spargebra::Query;
 use std::collections::{HashMap, HashSet};
 
@@ -78,12 +78,29 @@ impl InitBindings {
                 term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?,
             ));
         }
-        // spareval optimizes before applying runtime substitutions. For
-        // example it can fold BOUND(?x) to false in an empty pattern.
-        let evaluator = if substitutions.is_empty() {
-            QueryEvaluator::new()
-        } else {
-            QueryEvaluator::new().without_optimizations()
+        // spareval optimizes before applying runtime substitutions, so the
+        // optimizer must learn about the bindings from the query itself: it
+        // otherwise treats them as unbound, folding BOUND(?x) to false or
+        // dropping a FILTER that reads ?x. VALUES cannot hold a blank node, so
+        // such a binding runs without optimizations instead.
+        let seed: Option<Vec<_>> = substitutions
+            .iter()
+            .map(|(_, term)| ground_term(term).map(Some))
+            .collect();
+        let evaluator = match seed {
+            _ if substitutions.is_empty() => QueryEvaluator::new(),
+            Some(row) => {
+                let variables = substitutions.iter().map(|(v, _)| v.clone()).collect();
+                seed_bindings(
+                    pattern,
+                    GraphPattern::Values {
+                        variables,
+                        bindings: vec![row],
+                    },
+                );
+                QueryEvaluator::new()
+            }
+            None => QueryEvaluator::new().without_optimizations(),
         };
         Ok(Self {
             substitutions,
@@ -99,6 +116,35 @@ impl InitBindings {
             prepared = prepared.substitute_variable(variable.clone(), term.clone());
         }
         prepared
+    }
+}
+
+fn ground_term(term: &Term) -> Option<GroundTerm> {
+    match term {
+        Term::NamedNode(node) => Some(node.clone().into()),
+        Term::Literal(literal) => Some(literal.clone().into()),
+        _ => None,
+    }
+}
+
+/// Join `values` laterally onto the WHERE clause, below the solution
+/// modifiers, so the optimizer types every nested scope with the bindings.
+/// The runtime substitution binds the same values, so the rows are unchanged.
+fn seed_bindings(pattern: &mut GraphPattern, values: GraphPattern) {
+    use GraphPattern::*;
+    match pattern {
+        Slice { inner, .. }
+        | Distinct { inner }
+        | Reduced { inner }
+        | Project { inner, .. }
+        | OrderBy { inner, .. } => seed_bindings(inner, values),
+        _ => {
+            let right = std::mem::replace(pattern, Bgp { patterns: vec![] });
+            *pattern = Lateral {
+                left: Box::new(values),
+                right: Box::new(right),
+            };
+        }
     }
 }
 

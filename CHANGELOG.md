@@ -11,8 +11,9 @@ All notable changes to this project are documented here. Releases follow [Semant
 - Closure and union views now inherit RDFLib's `Graph.namespaces()` method.
   Replace `view.namespaces["ex"]` with `dict(view.namespaces())["ex"]` for
   a `URIRef`, or `view.namespace("ex")` for the IRI as a string.
-- Pickling a closure or union view captures its data and prefix bindings.
-  Unpickling restores an independent, read-only `ViewGraph` in memory.
+- Pickling a closure or union view captures its data, as N-Quads, and its
+  prefix bindings. Unpickling restores an independent, read-only `ViewGraph`
+  in memory.
 
 ### Fixed
 - SPARQL `initBindings` on views and datasets now pre-bind a variable wherever
@@ -24,15 +25,25 @@ All notable changes to this project are documented here. Releases follow [Semant
 - Views and datasets run queries from `rdflib.plugins.sparql.prepareQuery`
   with their preparation-time prefixes and base IRI. `FROM`, `FROM NAMED`
   and `GRAPH` select the same data as the equivalent text query.
-- A managed closure exposes its flattened root as its only named graph.
-  Explicit dataset clauses and closures opened through an alias retain
-  their query results after pickling.
+- A closure view exposes its flattened graph as its only named graph, named
+  by the IRI passed to `get_closure` or `view_closure`, on every backend.
+  Its store's `contexts()` reports that graph rather than the closure
+  members, and temporary and `graph_store=` environments no longer name it
+  after the canonical root when it was opened through an alias. Explicit
+  dataset clauses and aliased closures retain their query results after
+  pickling.
 - Iterating, serializing and pickling a managed closure preserve synthesized
   ontology declarations, including for files without an explicit declaration.
 - Text SPARQL queries on views and datasets resolve relative IRIs against the
   `base=` argument. A `BASE` declaration in the query takes precedence.
 - `ViewGraph.subjects()`, `predicates()` and `objects()` preserve repeated
   terms by default and deduplicate when called with `unique=True`, as in RDFLib.
+  Both forms read from the native backend.
+- Queries with IRI or literal `initBindings`, such as pySHACL's `$this`,
+  run with the SPARQL optimizer. On a 60,000-triple view, a query whose
+  bound pattern came last took 3.8 s on a persistent environment and 19 s
+  on a temporary one; it now takes under 1 ms. A blank-node binding still
+  runs unoptimized.
 - The package now ships its type information (`ontoenv/_native.pyi` and
   `py.typed`); previously the stub was not included in the wheel. The stub
   no longer describes `ViewGraph` as a non-`Graph` class with a `dict`

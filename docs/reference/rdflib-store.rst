@@ -44,6 +44,8 @@ table.
 Persistent local environments read closures directly from the rdf5d mmap
 snapshot. Temporary environments and those using a custom ``graph_store=``
 normalize the closure into a private in-memory read snapshot instead.
+Either way, a closure's SPARQL dataset holds one named graph, named by the
+IRI passed to ``get_closure`` (an alias stays an alias).
 
 Pickling a closure or union materializes the selected graph data in the
 pickle. A Python worker with OntoEnv installed can unpickle it as a

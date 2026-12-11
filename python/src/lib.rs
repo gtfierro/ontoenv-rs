@@ -21,7 +21,7 @@ use ontoenv::transform;
 use ontoenv::util::{get_file_contents, get_url_contents};
 use ontoenv::FailedImport;
 use ontoenv::ToUriString;
-use oxigraph::io::RdfFormat;
+use oxigraph::io::{RdfFormat, RdfParser, RdfSerializer};
 use oxigraph::model::{
     BlankNode, Graph as OxigraphGraph, GraphName, Literal, NamedNode, NamedNodeRef,
     NamedOrBlankNode, NamedOrBlankNodeRef, Quad, Term, TermRef, Triple, TripleRef,
@@ -1550,27 +1550,12 @@ fn gids_for_names(snapshot: &Snapshot, graph_names: &[String]) -> Vec<u64> {
     gids
 }
 
-/// Every physical gid in the snapshot (across all logical graph names).
-fn all_snapshot_gids(snapshot: &Snapshot) -> Vec<u64> {
-    let names: Vec<String> = snapshot.graph_names().map(str::to_string).collect();
-    gids_for_names(snapshot, &names)
-}
-
 /// The root ontology IRI of a closure patch, resolved from its root term id.
 fn patch_root_iri(patch: &rdf5d::ClosurePatch, snapshot: &Snapshot) -> String {
     match snapshot.file().externalize_id(patch.root_id()) {
         Ok(DecodedTerm::Iri(v)) => v.into_owned(),
         _ => String::new(),
     }
-}
-
-/// The snapshot's logical graphs as rdflib graph-name nodes.
-fn snapshot_named_graphs(snapshot: &Snapshot) -> Result<Vec<NamedOrBlankNode>> {
-    let mut values = Vec::new();
-    for graph_name in snapshot.graph_names() {
-        values.push(named_or_blank_node_from_graph_name(graph_name)?);
-    }
-    Ok(values)
 }
 
 /// The storage strategy currently bound to an `OntoEnvStore`.
@@ -1625,7 +1610,24 @@ impl RdfLibStoreBackend {
         }
     }
 
+    /// The backend graph names that serve the requested view graph names.
+    ///
+    /// A closure backend exposes one flattened graph, named after the
+    /// requested root, that is served by every member of its closure.
     fn restrict_names(&self, names: Vec<String>) -> Vec<String> {
+        if let Self::EnvSnapshotRdf5d {
+            snapshot,
+            scope,
+            patch: Some(patch),
+        } = self
+        {
+            let root = patch_root_iri(patch, snapshot);
+            return if names.contains(&root) {
+                scope.to_vec()
+            } else {
+                Vec::new()
+            };
+        }
         let mut seen = HashSet::new();
         names
             .into_iter()
@@ -1861,54 +1863,70 @@ fn parse_store_query(
     parser.parse_query(query).map_err(|e| value_error(&e))
 }
 
-macro_rules! apply_query_graph_selection {
-    ($prepared:expr, $query_graph:expr, $named_graphs:expr) => {{
-        if let Some(query_graph) = $query_graph {
-            let is_plain_str = query_graph
-                .get_type()
-                .name()
-                .map(|name| name == "str")
-                .unwrap_or(false);
-            if is_plain_str {
-                let value = query_graph.extract::<String>()?;
-                if value == "__UNION__" {
-                    $prepared.dataset_mut().set_default_graph(
-                        $named_graphs.iter().cloned().map(GraphName::from).collect(),
-                    );
-                    $prepared
-                        .dataset_mut()
-                        .set_available_named_graphs($named_graphs.to_vec());
+/// The default graph of a store query that has no `FROM` clause.
+enum DefaultGraphChoice {
+    /// The union of the named graphs the query may read.
+    Union,
+    /// One graph; `GraphName::DefaultGraph` is the store's own default graph.
+    Graph(GraphName),
+}
+
+impl DefaultGraphChoice {
+    /// Read RDFLib's `queryGraph`: `"__UNION__"` for a default-union
+    /// `Dataset`, otherwise the identifier of the graph being queried.
+    fn from_query_graph(query_graph: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let Some(query_graph) = query_graph else {
+            return Ok(Self::Union);
+        };
+        if query_graph
+            .get_type()
+            .name()
+            .is_ok_and(|name| name == "str")
+        {
+            return Ok(Self::Union);
+        }
+        let graph_name =
+            graph_name_from_python_context(Some(query_graph)).map_err(anyhow_to_pyerr)?;
+        if matches!(graph_name, GraphName::NamedNode(_))
+            && !is_rdflib_default_graph_name(&graph_name)
+        {
+            Ok(Self::Graph(graph_name))
+        } else {
+            Ok(Self::Graph(GraphName::DefaultGraph))
+        }
+    }
+
+    /// Select the query's dataset from the named graphs it may read.
+    /// Explicit `FROM` / `FROM NAMED` clauses take precedence.
+    fn apply(
+        &self,
+        dataset: &mut spareval::QueryDatasetSpecification,
+        has_from: bool,
+        allowed: &[NamedOrBlankNode],
+    ) {
+        if !has_from {
+            match self {
+                Self::Union => {
+                    dataset
+                        .set_default_graph(allowed.iter().cloned().map(GraphName::from).collect());
+                    dataset.set_available_named_graphs(allowed.to_vec());
                 }
-            } else {
-                let graph_name =
-                    graph_name_from_python_context(Some(query_graph)).map_err(anyhow_to_pyerr)?;
-                if matches!(graph_name, GraphName::BlankNode(_))
-                    || matches!(graph_name, GraphName::DefaultGraph)
-                    || is_rdflib_default_graph_name(&graph_name)
-                {
-                    $prepared
-                        .dataset_mut()
-                        .set_default_graph(vec![GraphName::DefaultGraph]);
-                    $prepared
-                        .dataset_mut()
-                        .set_available_named_graphs($named_graphs.to_vec());
-                } else {
-                    let default_graph = graph_name.clone();
-                    let allowed_graph = match graph_name {
-                        GraphName::NamedNode(node) => NamedOrBlankNode::NamedNode(node),
-                        GraphName::BlankNode(node) => NamedOrBlankNode::BlankNode(node),
-                        GraphName::DefaultGraph => unreachable!(),
-                    };
-                    $prepared
-                        .dataset_mut()
-                        .set_default_graph(vec![default_graph]);
-                    $prepared
-                        .dataset_mut()
-                        .set_available_named_graphs(vec![allowed_graph]);
+                Self::Graph(GraphName::NamedNode(node)) => {
+                    dataset.set_default_graph(vec![node.clone().into()]);
+                    dataset.set_available_named_graphs(vec![node.clone().into()]);
+                }
+                Self::Graph(_) => {
+                    dataset.set_default_graph(vec![GraphName::DefaultGraph]);
+                    dataset.set_available_named_graphs(allowed.to_vec());
                 }
             }
         }
-    }};
+        restrict_query_dataset(dataset, allowed);
+    }
+
+    fn is_union(&self) -> bool {
+        matches!(self, Self::Union)
+    }
 }
 
 /// Intersect a SPARQL dataset (including explicit FROM clauses) with a fixed
@@ -2106,6 +2124,177 @@ impl PyRdfLibStoreBackend {
         let dataset = dataset.clone();
         py.detach(move || cache.lock().unwrap().get_or_build(&dataset, names))
     }
+
+    /// The quads of the graphs `graph_names` (every graph when `None`) as a
+    /// standalone dataset, with any closure transform applied.
+    fn view_quads(&self, graph_names: Option<Vec<String>>) -> PyResult<OxDataset> {
+        let backend = self.backend_handle();
+        let graph_names = graph_names.map(|names| backend.restrict_names(names));
+        match &backend {
+            RdfLibStoreBackend::EnvSnapshotMaterialized { dataset, .. } => {
+                let Some(names) = graph_names else {
+                    return Ok((**dataset).clone());
+                };
+                let mut out = OxDataset::new();
+                for name in names {
+                    let Ok(name) = NamedNode::new(name) else {
+                        continue;
+                    };
+                    for quad in
+                        dataset.quads_for_pattern(None, None, None, Some(name.as_ref().into()))
+                    {
+                        out.insert(quad);
+                    }
+                }
+                Ok(out)
+            }
+            RdfLibStoreBackend::EnvSnapshotRdf5d {
+                snapshot,
+                scope,
+                patch,
+            } => {
+                let names = graph_names.unwrap_or_else(|| scope.to_vec());
+                let all = Pattern {
+                    s: None,
+                    p: None,
+                    o: None,
+                };
+                let mut rows = rdf5d_grouped_rows(snapshot, patch.as_ref(), all, &names)?;
+                let mut terms: HashMap<u64, Term> = HashMap::new();
+                let mut term = |id: u64| -> PyResult<Term> {
+                    if let Some(term) = terms.get(&id) {
+                        return Ok(term.clone());
+                    }
+                    let decoded = snapshot
+                        .file()
+                        .externalize_id(id)
+                        .map_err(r5error_to_pyerr)?;
+                    let term = decoded_term_to_term(decoded).map_err(anyhow_to_pyerr)?;
+                    terms.insert(id, term.clone());
+                    Ok(term)
+                };
+                let mut out = OxDataset::new();
+                while let Some(((s, p, o), contexts)) = rows.next() {
+                    let subject = term_to_subject(term(s)?).map_err(anyhow_to_pyerr)?;
+                    let predicate = term_to_predicate(term(p)?).map_err(anyhow_to_pyerr)?;
+                    let object = term(o)?;
+                    for context in contexts {
+                        let graph_name = named_or_blank_node_from_graph_name(&context)
+                            .map_err(anyhow_to_pyerr)?;
+                        out.insert(&Quad::new(
+                            subject.clone(),
+                            predicate.clone(),
+                            object.clone(),
+                            graph_name,
+                        ));
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// Run a parsed store query over `graph_names` (all of the backend's
+    /// graphs when `None`), with `choice` as the default graph when the
+    /// query has no `FROM` clause.
+    fn run_query(
+        &self,
+        py: Python<'_>,
+        mut parsed: spargebra::Query,
+        bindings: &InitBindings,
+        graph_names: Option<Vec<String>>,
+        choice: DefaultGraphChoice,
+    ) -> PyResult<Py<PyAny>> {
+        let backend = self.backend_handle();
+        let has_from = parsed.dataset().is_some();
+        let requested = graph_names.map(|names| backend.restrict_names(names));
+        let names = |scope: &[String]| requested.clone().unwrap_or_else(|| scope.to_vec());
+        let query_error = |e: spareval::QueryEvaluationError| {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string())
+        };
+        match &backend {
+            RdfLibStoreBackend::EnvSnapshotMaterialized {
+                dataset,
+                named_graphs,
+            } => {
+                let allowed = match &requested {
+                    Some(names) => filter_named_graphs(named_graphs, names),
+                    None => named_graphs.to_vec(),
+                };
+                let mut prepared = bindings.prepare(&parsed);
+                choice.apply(prepared.dataset_mut(), has_from, &allowed);
+                // SPARQL's default graph is the merge of its graphs: a triple
+                // in several of them appears once.
+                let defaults = named_default_graphs(prepared.dataset_mut());
+                let dataset = if defaults.len() > 1 {
+                    prepared
+                        .dataset_mut()
+                        .set_default_graph(vec![GraphName::DefaultGraph]);
+                    self.union_default_dataset(py, dataset, defaults)
+                } else {
+                    dataset.clone()
+                };
+                let results = prepared.execute(&*dataset).map_err(query_error)?;
+                query_results_to_python(py, results, &bindings.hidden)
+            }
+            RdfLibStoreBackend::EnvSnapshotRdf5d {
+                snapshot,
+                scope,
+                patch: Some(patch),
+            } => {
+                // A closure exposes one flattened graph, named after its root,
+                // served by the closure members.
+                let members = names(scope);
+                let root = NamedNode::new_unchecked(patch_root_iri(patch, snapshot));
+                let allowed = if members.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![root.into()]
+                };
+                let mut prepared = bindings.prepare(&parsed);
+                choice.apply(prepared.dataset_mut(), has_from, &allowed);
+                let gids = gids_for_names(snapshot, &members);
+                let results = prepared
+                    .execute(rdf5d::ClosureSparqlView::new(snapshot, patch.clone(), gids))
+                    .map_err(query_error)?;
+                query_results_to_python(py, results, &bindings.hidden)
+            }
+            RdfLibStoreBackend::EnvSnapshotRdf5d {
+                snapshot,
+                scope,
+                patch: None,
+            } => {
+                let names = names(scope);
+                let name_refs: Vec<_> = names.iter().map(String::as_str).collect();
+                let view = rdf5d::View::from_names(snapshot, &name_refs);
+                // The view's own default graph is the union of its graphs.
+                // Rewrite property-path closures it knows about into
+                // materialized VALUES blocks before spareval sees the query.
+                let union = !has_from && choice.is_union();
+                if union {
+                    view.rewrite_query(&mut parsed);
+                }
+                let allowed = RdfLibStoreBackend::named_graphs(&names)?;
+                let mut prepared = bindings.prepare(&parsed);
+                choice.apply(prepared.dataset_mut(), has_from, &allowed);
+                let default_view =
+                    has_from.then(|| query_default_view(snapshot, prepared.dataset_mut()));
+                if union || default_view.is_some() {
+                    prepared
+                        .dataset_mut()
+                        .set_default_graph(vec![GraphName::DefaultGraph]);
+                }
+                let mut dataset = view.sparql_view();
+                if let Some(default_view) = &default_view {
+                    dataset = dataset
+                        .with_default_graph(default_view)
+                        .map_err(|error| anyhow_to_pyerr(error.into()))?;
+                }
+                let results = prepared.execute(dataset).map_err(query_error)?;
+                query_results_to_python(py, results, &bindings.hidden)
+            }
+        }
+    }
 }
 
 #[pymethods]
@@ -2113,6 +2302,54 @@ impl PyRdfLibStoreBackend {
     #[new]
     fn new() -> Self {
         Self::from_backend(RdfLibStoreBackend::default())
+    }
+
+    /// Copy the graphs `graph_names` (every graph when ``None``) into a new
+    /// in-memory backend, with any closure transform applied.
+    #[pyo3(signature = (graph_names = None))]
+    fn copy_scoped(&self, py: Python<'_>, graph_names: Option<Vec<String>>) -> PyResult<Self> {
+        let dataset = py.detach(|| self.view_quads(graph_names))?;
+        Ok(Self::from_backend(RdfLibStoreBackend::materialized(
+            Arc::new(dataset),
+        )))
+    }
+
+    /// Serialize the graphs `graph_names` (every graph when ``None``) as
+    /// N-Quads, with any closure transform applied. Blank node labels are kept.
+    #[pyo3(signature = (graph_names = None))]
+    fn dump_nquads(
+        &self,
+        py: Python<'_>,
+        graph_names: Option<Vec<String>>,
+    ) -> PyResult<Py<pyo3::types::PyBytes>> {
+        let data = py.detach(|| -> PyResult<Vec<u8>> {
+            let dataset = self.view_quads(graph_names)?;
+            let mut serializer =
+                RdfSerializer::from_format(RdfFormat::NQuads).for_writer(Vec::new());
+            for quad in dataset.iter() {
+                serializer.serialize_quad(quad)?;
+            }
+            Ok(serializer.finish()?)
+        })?;
+        Ok(pyo3::types::PyBytes::new(py, &data).unbind())
+    }
+
+    /// A new in-memory backend holding the quads of an N-Quads document.
+    #[staticmethod]
+    fn from_nquads(py: Python<'_>, data: &[u8]) -> PyResult<Self> {
+        let dataset = py.detach(|| -> PyResult<OxDataset> {
+            let mut dataset = OxDataset::new();
+            for quad in RdfParser::from_format(RdfFormat::NQuads).for_slice(data) {
+                let quad = quad.map_err(|error| {
+                    PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string())
+                })?;
+                dataset.insert(&quad);
+            }
+            Ok(dataset)
+        })?;
+        Ok(Self::from_backend(RdfLibStoreBackend::materialized(
+            Arc::new(dataset),
+        )))
     }
 
     /// Bind this store to an in-memory snapshot built from a Python-supplied
@@ -2676,47 +2913,9 @@ impl PyRdfLibStoreBackend {
                     o: object_id,
                 };
 
-                if patch.is_none() {
-                    let gids = gids_for_names(snapshot, &graph_names);
-                    let grouped = streaming_store_rows(snapshot, pat, Scope::Gids(&gids), None)?;
-                    return Ok(Py::new(
-                        py,
-                        StoreTriplesIter {
-                            snapshot: snapshot.clone(),
-                            grouped,
-                            ctors,
-                            term_cache: self.term_cache.clone(),
-                            graph_cache: HashMap::new(),
-                        },
-                    )?
-                    .into_any());
-                }
-
-                let patch = patch.as_ref().expect("checked above").clone();
-                let gids = gids_for_names(snapshot, &graph_names);
-                let rows = snapshot
-                    .grouped_scan(pat, Scope::Gids(&gids))
-                    .map_err(r5error_to_pyerr)?;
-                let additions = patch
-                    .additions()
-                    .iter()
-                    .copied()
-                    .filter(|&(s, p, o)| {
-                        pat.s.is_none_or(|x| x == s)
-                            && pat.p.is_none_or(|x| x == p)
-                            && pat.o.is_none_or(|x| x == o)
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter();
-                let root = patch_root_iri(&patch, snapshot);
                 let iter = StoreTriplesIter {
                     snapshot: snapshot.clone(),
-                    grouped: StoreGroupedRows::Closure {
-                        rows,
-                        patch,
-                        root,
-                        additions,
-                    },
+                    grouped: rdf5d_grouped_rows(snapshot, patch.as_ref(), pat, &graph_names)?,
                     ctors,
                     term_cache: self.term_cache.clone(),
                     graph_cache: HashMap::new(),
@@ -2927,6 +3126,9 @@ impl PyRdfLibStoreBackend {
         }
     }
 
+    /// Run a SPARQL query over every graph of this backend. Without a `FROM`
+    /// clause, RDFLib's ``queryGraph`` picks the default graph: the union for
+    /// ``"__UNION__"``, otherwise the named graph being queried.
     fn query(
         &self,
         py: Python<'_>,
@@ -2938,98 +3140,8 @@ impl PyRdfLibStoreBackend {
     ) -> PyResult<Py<PyAny>> {
         let mut parsed = parse_store_query(query, base, prefixes)?;
         let bindings = InitBindings::new(py, &mut parsed, init_bindings)?;
-        let backend = self.backend_handle();
-        match &backend {
-            RdfLibStoreBackend::EnvSnapshotMaterialized {
-                dataset,
-                named_graphs,
-            } => {
-                let mut prepared = bindings.prepare(&parsed);
-                if parsed.dataset().is_none() {
-                    apply_query_graph_selection!(&mut prepared, query_graph, &named_graphs);
-                }
-                restrict_query_dataset(prepared.dataset_mut(), named_graphs);
-                let dataset = if parsed.dataset().is_some()
-                    || query_graph.is_some_and(|graph| {
-                        graph
-                            .extract::<String>()
-                            .is_ok_and(|name| name == "__UNION__")
-                    }) {
-                    let defaults = named_default_graphs(prepared.dataset_mut());
-                    prepared
-                        .dataset_mut()
-                        .set_default_graph(vec![GraphName::DefaultGraph]);
-                    self.union_default_dataset(py, dataset, defaults)
-                } else {
-                    dataset.clone()
-                };
-                let results = prepared
-                    .execute(&*dataset)
-                    .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-                query_results_to_python(py, results, &bindings.hidden)
-            }
-            RdfLibStoreBackend::EnvSnapshotRdf5d {
-                snapshot,
-                patch,
-                scope,
-                ..
-            } => {
-                // Rewrite property-path closures the snapshot knows about into
-                // materialized VALUES blocks before handing the query to spareval.
-                let names: Vec<_> = scope.iter().map(String::as_str).collect();
-                let scoped_view = rdf5d::View::from_names(snapshot, &names);
-                let default_is_union = query_graph.is_some_and(|graph| {
-                    graph
-                        .extract::<String>()
-                        .is_ok_and(|name| name == "__UNION__")
-                });
-                // A dataset-wide path cache is valid only for a union default
-                // graph. FROM and per-graph queries use the scoped evaluator.
-                if parsed.dataset().is_none() && default_is_union {
-                    scoped_view.rewrite_query(&mut parsed);
-                }
-                let named_graphs = RdfLibStoreBackend::named_graphs(scope)?;
-                let mut prepared = bindings.prepare(&parsed);
-                if parsed.dataset().is_none() {
-                    apply_query_graph_selection!(&mut prepared, query_graph, &named_graphs);
-                }
-                restrict_query_dataset(prepared.dataset_mut(), &named_graphs);
-                let default_view = parsed
-                    .dataset()
-                    .is_some()
-                    .then(|| query_default_view(snapshot, prepared.dataset_mut()));
-                if (default_view.is_none() && default_is_union)
-                    || (patch.is_none() && default_view.is_some())
-                {
-                    prepared
-                        .dataset_mut()
-                        .set_default_graph(vec![GraphName::DefaultGraph]);
-                }
-                let results = match patch {
-                    // Closure view: flatten the whole snapshot into one
-                    // de-duplicated graph with the patch applied.
-                    Some(patch) => {
-                        let gids = all_snapshot_gids(snapshot);
-                        prepared.execute(rdf5d::ClosureSparqlView::new(
-                            snapshot,
-                            patch.clone(),
-                            gids,
-                        ))
-                    }
-                    None => {
-                        let mut dataset = scoped_view.sparql_view();
-                        if let Some(default_view) = &default_view {
-                            dataset = dataset
-                                .with_default_graph(default_view)
-                                .map_err(|error| anyhow_to_pyerr(error.into()))?;
-                        }
-                        prepared.execute(dataset)
-                    }
-                }
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-                query_results_to_python(py, results, &bindings.hidden)
-            }
-        }
+        let choice = DefaultGraphChoice::from_query_graph(query_graph)?;
+        self.run_query(py, parsed, &bindings, None, choice)
     }
 
     /// Stream every triple across a list of named graphs without pattern
@@ -3056,42 +3168,48 @@ impl PyRdfLibStoreBackend {
         self.triples_in_graphs(py, subject, predicate, object, graph_names)
     }
 
-    /// Yield the unique subjects of triples matching ``(predicate, object)``
-    /// across the scope's named graphs. De-duplication is exact (rdflib term
-    /// equality) and reuses the per-backend matching logic from
+    /// The subjects of triples matching ``(predicate, object)`` across the
+    /// scope's named graphs: one per distinct matching triple, as in RDFLib,
+    /// or each term once with ``unique``. Matching reuses
     /// :py:meth:`triples_in_graphs`.
+    #[pyo3(signature = (graph_names, predicate=None, object=None, unique=true))]
     fn subjects_scoped(
         &self,
         py: Python<'_>,
         graph_names: Vec<String>,
         predicate: Option<&Bound<'_, PyAny>>,
         object: Option<&Bound<'_, PyAny>>,
+        unique: bool,
     ) -> PyResult<Py<PyAny>> {
-        scoped_unique_terms(self, py, graph_names, None, predicate, object, 0)
+        scoped_terms(self, py, graph_names, [None, predicate, object], 0, unique)
     }
 
-    /// Yield the unique predicates of triples matching ``(subject, object)``
-    /// across the scope's named graphs.
+    /// The predicates of triples matching ``(subject, object)``; see
+    /// :py:meth:`subjects_scoped`.
+    #[pyo3(signature = (graph_names, subject=None, object=None, unique=true))]
     fn predicates_scoped(
         &self,
         py: Python<'_>,
         graph_names: Vec<String>,
         subject: Option<&Bound<'_, PyAny>>,
         object: Option<&Bound<'_, PyAny>>,
+        unique: bool,
     ) -> PyResult<Py<PyAny>> {
-        scoped_unique_terms(self, py, graph_names, subject, None, object, 1)
+        scoped_terms(self, py, graph_names, [subject, None, object], 1, unique)
     }
 
-    /// Yield the unique objects of triples matching ``(subject, predicate)``
-    /// across the scope's named graphs.
+    /// The objects of triples matching ``(subject, predicate)``; see
+    /// :py:meth:`subjects_scoped`.
+    #[pyo3(signature = (graph_names, subject=None, predicate=None, unique=true))]
     fn objects_scoped(
         &self,
         py: Python<'_>,
         graph_names: Vec<String>,
         subject: Option<&Bound<'_, PyAny>>,
         predicate: Option<&Bound<'_, PyAny>>,
+        unique: bool,
     ) -> PyResult<Py<PyAny>> {
-        scoped_unique_terms(self, py, graph_names, subject, predicate, None, 2)
+        scoped_terms(self, py, graph_names, [subject, predicate, None], 2, unique)
     }
 
     /// Run a SPARQL query scoped to a list of named graphs.
@@ -3112,90 +3230,13 @@ impl PyRdfLibStoreBackend {
     ) -> PyResult<Py<PyAny>> {
         let mut parsed = parse_store_query(query, base, prefixes)?;
         let bindings = InitBindings::new(py, &mut parsed, init_bindings)?;
-        let backend = self.backend_handle();
-        let graph_names = backend.restrict_names(graph_names);
-        match &backend {
-            RdfLibStoreBackend::EnvSnapshotMaterialized {
-                dataset,
-                named_graphs,
-            } => {
-                let scoped = filter_named_graphs(named_graphs, &graph_names);
-                let mut prepared = bindings.prepare(&parsed);
-                restrict_query_dataset(prepared.dataset_mut(), &scoped);
-                let defaults = if parsed.dataset().is_none() {
-                    scoped.clone()
-                } else {
-                    named_default_graphs(prepared.dataset_mut())
-                };
-                let dataset = self.union_default_dataset(py, dataset, defaults);
-                prepared
-                    .dataset_mut()
-                    .set_default_graph(vec![GraphName::DefaultGraph]);
-                let results = prepared
-                    .execute(&*dataset)
-                    .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-                query_results_to_python(py, results, &bindings.hidden)
-            }
-            RdfLibStoreBackend::EnvSnapshotRdf5d {
-                snapshot, patch, ..
-            } => {
-                // Rewrite property-path closures the snapshot knows about into
-                // materialized VALUES blocks before handing the query to spareval.
-                let names: Vec<_> = graph_names.iter().map(String::as_str).collect();
-                let scoped_view = rdf5d::View::from_names(snapshot, &names);
-                if patch.is_none() && parsed.dataset().is_none() {
-                    scoped_view.rewrite_query(&mut parsed);
-                }
-                let mut prepared = bindings.prepare(&parsed);
-                let default_view;
-                let results = match patch {
-                    // Closure view: one flattened, de-duplicated graph (the
-                    // root), scoped to the closure's gids. The default graph
-                    // and the single named graph are the root IRI.
-                    Some(patch) => {
-                        let root = NamedNode::new_unchecked(patch_root_iri(patch, snapshot));
-                        if parsed.dataset().is_some() {
-                            restrict_query_dataset(prepared.dataset_mut(), &[root.into()]);
-                        } else {
-                            prepared
-                                .dataset_mut()
-                                .set_default_graph(vec![GraphName::from(root.clone())]);
-                            prepared
-                                .dataset_mut()
-                                .set_available_named_graphs(vec![root.into()]);
-                        }
-                        let gids = gids_for_names(snapshot, &graph_names);
-                        prepared.execute(rdf5d::ClosureSparqlView::new(
-                            snapshot,
-                            patch.clone(),
-                            gids,
-                        ))
-                    }
-                    None => {
-                        let named_graphs =
-                            snapshot_named_graphs(snapshot).map_err(anyhow_to_pyerr)?;
-                        let scoped = filter_named_graphs(&named_graphs, &graph_names);
-                        restrict_query_dataset(prepared.dataset_mut(), &scoped);
-                        default_view = parsed
-                            .dataset()
-                            .is_some()
-                            .then(|| query_default_view(snapshot, prepared.dataset_mut()));
-                        prepared
-                            .dataset_mut()
-                            .set_default_graph(vec![GraphName::DefaultGraph]);
-                        let mut dataset = scoped_view.sparql_view();
-                        if let Some(default_view) = &default_view {
-                            dataset = dataset
-                                .with_default_graph(default_view)
-                                .map_err(|error| anyhow_to_pyerr(error.into()))?;
-                        }
-                        prepared.execute(dataset)
-                    }
-                }
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-                query_results_to_python(py, results, &bindings.hidden)
-            }
-        }
+        self.run_query(
+            py,
+            parsed,
+            &bindings,
+            Some(graph_names),
+            DefaultGraphChoice::Union,
+        )
     }
 }
 
@@ -3207,29 +3248,31 @@ impl PyRdfLibStoreBackend {
 /// de-duplicates triples per-backend) and collapses to unique terms using a
 /// Python ``set``, so rdflib term equality — including datatype and language
 /// on literals — is respected exactly.
-fn scoped_unique_terms(
+fn scoped_terms(
     backend: &PyRdfLibStoreBackend,
     py: Python<'_>,
     graph_names: Vec<String>,
-    subject: Option<&Bound<'_, PyAny>>,
-    predicate: Option<&Bound<'_, PyAny>>,
-    object: Option<&Bound<'_, PyAny>>,
+    pattern: [Option<&Bound<'_, PyAny>>; 3],
     index: usize,
+    unique: bool,
 ) -> PyResult<Py<PyAny>> {
+    let [subject, predicate, object] = pattern;
     let rows = backend.triples_in_graphs(py, subject, predicate, object, graph_names)?;
-    let rows_bound = rows.bind(py);
-    let set = PySet::empty(py)?;
-    for row in rows_bound.try_iter()? {
-        let row = row?;
-        let triple_tuple = row.get_item(0)?;
-        let term = triple_tuple.get_item(index)?;
-        set.add(term)?;
+    let terms = rows
+        .bind(py)
+        .try_iter()?
+        .map(|row| row?.get_item(0)?.get_item(index));
+    if unique {
+        let set = PySet::empty(py)?;
+        for term in terms {
+            set.add(term?)?;
+        }
+        Ok(PyList::new(py, set.iter())?.into_any().unbind())
+    } else {
+        Ok(PyList::new(py, terms.collect::<PyResult<Vec<_>>>()?)?
+            .into_any()
+            .unbind())
     }
-    let mut out: Vec<Py<PyAny>> = Vec::new();
-    for item in set.iter() {
-        out.push(item.into_any().unbind());
-    }
-    Ok(PyList::new(py, out)?.into_any().unbind())
 }
 
 /// Filter ``named_graphs`` down to those whose IRI/blank-node id appears in
@@ -3359,7 +3402,11 @@ fn build_view_graph(
         }
         None => shared_backend,
     };
-    instantiate_view_graph(py, backend, names, namespaces)
+    // A closure view exposes one flattened graph, named as requested (which
+    // can be an alias of the canonical root); its backend scans the members.
+    let exposed = config.map(|cfg| [cfg.root_iri.clone()]);
+    let scope = exposed.as_ref().map_or(names, |root| &root[..]);
+    instantiate_view_graph(py, backend, scope, namespaces)
 }
 
 /// Internal cache for the lazily-built Dataset used by [`OntoEnv::get_graph`].
@@ -3546,6 +3593,40 @@ fn streaming_store_rows(
         rows,
         snapshot: snapshot.clone(),
         patch,
+    })
+}
+
+/// Rows matching `pat` in the snapshot graphs `graph_names`. With a closure
+/// patch they form one flattened graph named after the closure root.
+fn rdf5d_grouped_rows(
+    snapshot: &Arc<Snapshot>,
+    patch: Option<&Arc<rdf5d::ClosurePatch>>,
+    pat: Pattern,
+    graph_names: &[String],
+) -> PyResult<StoreGroupedRows> {
+    let gids = gids_for_names(snapshot, graph_names);
+    let Some(patch) = patch else {
+        return streaming_store_rows(snapshot, pat, Scope::Gids(&gids), None);
+    };
+    let rows = snapshot
+        .grouped_scan(pat, Scope::Gids(&gids))
+        .map_err(r5error_to_pyerr)?;
+    let additions = patch
+        .additions()
+        .iter()
+        .copied()
+        .filter(|&(s, p, o)| {
+            pat.s.is_none_or(|x| x == s)
+                && pat.p.is_none_or(|x| x == p)
+                && pat.o.is_none_or(|x| x == o)
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    Ok(StoreGroupedRows::Closure {
+        rows,
+        patch: patch.clone(),
+        root: patch_root_iri(patch, snapshot),
+        additions,
     })
 }
 
@@ -5650,7 +5731,7 @@ impl OntoEnv {
         remove_owl_imports: bool,
         rewrite_sh_prefixes: bool,
     ) -> PyResult<(Py<PyAny>, Vec<String>)> {
-        let (requested_root, root_id, closure, names, namespaces, published) = {
+        let (requested_root, closure, names, namespaces, published) = {
             let iri = NamedNode::new(uri)
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
             let inner = self.inner.clone();
@@ -5675,7 +5756,7 @@ impl OntoEnv {
             let namespaces = env
                 .get_namespaces_for_graphs(&closure)
                 .map_err(anyhow_to_pyerr)?;
-            (iri, graphid, closure, names, namespaces, env.snapshot())
+            (iri, closure, names, namespaces, env.snapshot())
         };
 
         if let Some(inner) = published {
@@ -5707,7 +5788,7 @@ impl OntoEnv {
                     Some(remove_owl_imports),
                 )
                 .map_err(anyhow_to_pyerr)?;
-            let root_graph = GraphName::NamedNode(root_id.name().into_owned());
+            let root_graph = GraphName::NamedNode(requested_root.clone());
             let mut flattened = OxDataset::new();
             for quad in union.dataset.iter() {
                 flattened.insert(&Quad::new(
@@ -5726,7 +5807,9 @@ impl OntoEnv {
             )),
         )?
         .into_any();
-        let view = instantiate_view_graph(py, backend, &names, namespaces)?;
+        // Like the rdf5d closure view, expose one graph named as requested.
+        let exposed = [requested_root.as_str().to_owned()];
+        let view = instantiate_view_graph(py, backend, &exposed, namespaces)?;
         Ok((view, names))
     }
 

@@ -21,7 +21,6 @@ to ``copy`` otherwise.
 from __future__ import annotations
 
 from collections.abc import Generator, Iterable, Iterator, Mapping
-from itertools import chain
 from typing import Any, Literal, SupportsIndex, cast
 
 from rdflib import BNode, Dataset, Graph, URIRef, plugin
@@ -86,17 +85,6 @@ def add_triples_to_graph(graph: Graph, triples: Iterable[tuple[Any, Any, Any]]) 
     add = graph.add
     for triple in triples:
         add(triple)
-
-
-def _materialized_backend(
-    rows: Iterable[tuple[tuple[Node, Node, Node], Iterable[Node | None]]],
-) -> _RdfLibStoreBackend:
-    """Copy grouped ``(triple, contexts)`` rows into a new in-memory backend."""
-    backend = _RdfLibStoreBackend()
-    backend.bind_materialized_snapshot(
-        (*triple, context) for triple, contexts in rows for context in contexts
-    )
-    return backend
 
 
 def dataset_from_snapshot(snapshot: Any, graph_names: list[str] | None = None) -> Dataset:
@@ -286,7 +274,7 @@ class OntoEnvStore(_PrefixTable, Store):
         # collisions across versions. The owner pins catalog/config as well.
         backend = snapshot._backend(graph_names)
         if mode == "copy":
-            backend = _materialized_backend(backend.triples(None, None, None, None))
+            backend = backend.copy_scoped()
         namespaces = (
             snapshot.get_namespaces() if graph_names is None
             else snapshot.get_namespaces_for_graphs(graph_names)
@@ -607,14 +595,12 @@ class ViewGraph(Graph):
             store.bind(prefix, URIRef(namespace), override=True)
 
     def __reduce_ex__(self, protocol: SupportsIndex) -> tuple[Any, ...]:
-        # Grouped rows retain named-graph membership for SPARQL GRAPH queries
-        # and include the closure transformations visible to the caller.
-        if self._scope is None:
-            rows = self._backend.triples(None, None, None, None)
-        else:
-            rows = self._backend.triples_scoped(list(self._scope), None, None, None)
+        # N-Quads keep named-graph membership for SPARQL GRAPH queries and
+        # the closure transformations visible to the caller.
+        scope = None if self._scope is None else list(self._scope)
         return _restore_view_graph, (
-            self.identifier, self._scope, dict(self.namespaces()), list(rows), self.base,
+            self.identifier, self._scope, dict(self.namespaces()),
+            self._backend.dump_nquads(scope), self.base,
         )
 
     # -- triple pattern access --
@@ -641,25 +627,25 @@ class ViewGraph(Graph):
 
     def subjects(self, predicate: Any = None, object: Any = None, unique: bool = False):  # type: ignore[override]
         if (
-            unique and self._scope is not None
+            self._scope is not None
             and not isinstance(predicate, RdflibPath)
             and not isinstance(object, (list, tuple))
         ):
-            return iter(self._backend.subjects_scoped(list(self._scope), predicate, object))
+            return iter(self._backend.subjects_scoped(list(self._scope), predicate, object, unique))
         return super().subjects(predicate, object, unique)
 
     def predicates(self, subject: Any = None, object: Any = None, unique: bool = False):  # type: ignore[override]
-        if unique and self._scope is not None:
-            return iter(self._backend.predicates_scoped(list(self._scope), subject, object))
+        if self._scope is not None:
+            return iter(self._backend.predicates_scoped(list(self._scope), subject, object, unique))
         return super().predicates(subject, object, unique)
 
     def objects(self, subject: Any = None, predicate: Any = None, unique: bool = False):  # type: ignore[override]
         if (
-            unique and self._scope is not None
+            self._scope is not None
             and not isinstance(predicate, RdflibPath)
             and not isinstance(subject, (list, tuple))
         ):
-            return iter(self._backend.objects_scoped(list(self._scope), subject, predicate))
+            return iter(self._backend.objects_scoped(list(self._scope), subject, predicate, unique))
         return super().objects(subject, predicate, unique)
 
     # -- query --
@@ -719,17 +705,10 @@ def _restore_view_graph(
     identifier: URIRef | BNode,
     scope: tuple[str, ...] | None,
     namespaces: dict[str, URIRef],
-    rows: list[tuple[tuple[Node, Node, Node], list[Node | None]]],
+    nquads: bytes,
     base: str | None,
 ) -> ViewGraph:
-    backend = _materialized_backend(rows)
-    if scope is not None:
-        # A managed closure scans canonical members, but its flattened graph
-        # can be named after the requested alias. Include that serialized context.
-        named_contexts = dict.fromkeys(
-            name for _, contexts in rows for name in contexts if name is not None
-        )
-        scope = tuple(dict.fromkeys(chain(scope, map(str, named_contexts))))
+    backend = _RdfLibStoreBackend.from_nquads(nquads)
     view = ViewGraph(backend, scope, namespaces, identifier=identifier)
     view.base = base
     return view

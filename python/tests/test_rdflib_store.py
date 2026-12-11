@@ -3,6 +3,7 @@ from __future__ import annotations
 import pickle
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 from rdflib import Dataset, Graph, Literal, URIRef
@@ -537,6 +538,31 @@ def test_aliased_closure_pickle_preserves_projected_graph(
         assert not graph.query("ASK FROM <urn:root> { ?s ?p ?o }").askAnswer
 
 
+@pytest.mark.parametrize("temporary", [False, True])
+def test_aliased_closure_exposes_one_graph_on_every_backend(
+    tmp_path: Path, temporary: bool
+) -> None:
+    source = tmp_path / "aliased.ttl"
+    source.write_text(
+        "<urn:root> a <http://www.w3.org/2002/07/owl#Ontology> .\n"
+        "<urn:subject> <urn:predicate> <urn:object> .\n"
+    )
+    env = _new_env(tmp_path, temporary)
+    try:
+        env.add(str(source))
+        env.add_alias("urn:alias", "urn:root")
+        view, members = env.get_closure("urn:alias")
+        assert members == ["urn:root"]
+        graphs = {
+            row.g for row in view.query("SELECT DISTINCT ?g { GRAPH ?g { ?s ?p ?o } }")
+        }
+        assert graphs == {URIRef("urn:alias")}
+        assert [str(g.identifier) for g in view.store.contexts()] == ["urn:alias"]
+        assert view.query("ASK FROM <urn:alias> { <urn:subject> ?p ?o }").askAnswer
+    finally:
+        env.close()
+
+
 def test_managed_closure_exposes_synthesized_terms(tmp_path: Path) -> None:
     source = tmp_path / "undeclared.ttl"
     source.write_text("<urn:subject> <urn:predicate> 1 .")
@@ -682,6 +708,65 @@ def _query_targets(env: OntoEnv) -> dict[str, object]:
     closure, _ = env.get_closure("urn:root")
     union, _ = env.get_union(["urn:root", "urn:dep"])
     return {"closure": closure, "union": union, "dataset": env.get_dataset()}
+
+
+_BOUND_QUERY_DATA = """
+<urn:onto> a <http://www.w3.org/2002/07/owl#Ontology> .
+<urn:a> <urn:p> <urn:b1> , <urn:b2> ; <urn:n> 1.0 .
+<urn:c> <urn:p> <urn:b3> ; <urn:n> 2 .
+<urn:b1> <urn:q> <urn:a> .
+_:k <urn:bn> "blank" .
+"""
+
+_BOUND_QUERIES = [
+    "SELECT ?v WHERE { ?x <urn:p> ?v }",
+    "SELECT ?v WHERE { ?v <urn:q> ?x . ?s <urn:p> ?v }",
+    "SELECT ?s ?v WHERE { ?s <urn:p> ?v FILTER(?s = ?x) }",
+    "SELECT ?s WHERE { ?s <urn:n> ?v FILTER(?v = ?x) }",
+    "SELECT ?s WHERE { ?s <urn:n> ?v FILTER(sameTerm(?v, ?x)) }",
+    "SELECT ?v ?b WHERE { ?s <urn:p> ?v BIND(BOUND(?x) AS ?b) }",
+    "SELECT ?v WHERE { ?s <urn:p> ?v FILTER NOT EXISTS { ?v <urn:q> ?x } }",
+    "SELECT ?s (COUNT(?v) AS ?c) WHERE { ?s <urn:p> ?v FILTER(?s != ?x) } GROUP BY ?s",
+    "SELECT ?v WHERE { { SELECT ?v WHERE { ?x <urn:p> ?v } ORDER BY DESC(?v) LIMIT 1 } }",
+    "ASK { ?x <urn:p> <urn:b2> }",
+    "ASK { FILTER(BOUND(?x)) }",
+]
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+@pytest.mark.parametrize("target", ["closure", "union"])
+@pytest.mark.parametrize(
+    "binding", [URIRef("urn:a"), URIRef("urn:c"), Literal(1)], ids=["a", "c", "one"]
+)
+def test_optimized_init_bindings_match_rdflib(
+    tmp_path: Path, temporary: bool, target: str, binding: Any
+) -> None:
+    source = tmp_path / "bound.ttl"
+    source.write_text(_BOUND_QUERY_DATA)
+    reference = Graph().parse(source)
+    env = _new_env(tmp_path, temporary)
+    try:
+        env.add(str(source))
+        if target == "closure":
+            view, _ = env.get_closure("urn:onto")
+        else:
+            view, _ = env.get_union(["urn:onto"])
+
+        def rows(graph: Graph, query: str) -> Any:
+            result = graph.query(query, initBindings={"x": binding})
+            if result.type == "ASK":
+                return result.askAnswer
+            return sorted(tuple(map(str, row)) for row in result)
+
+        for query in _BOUND_QUERIES:
+            assert rows(view, query) == rows(reference, query), query
+
+        # A blank node cannot be seeded into VALUES; it still binds.
+        blank = next(view.subjects(URIRef("urn:bn"), None))
+        result = view.query("SELECT ?v WHERE { ?x <urn:bn> ?v }", initBindings={"x": blank})
+        assert [str(row.v) for row in result] == ["blank"]
+    finally:
+        env.close()
 
 
 @pytest.mark.parametrize("temporary", [False, True])
