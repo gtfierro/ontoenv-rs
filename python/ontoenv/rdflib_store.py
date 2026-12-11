@@ -50,6 +50,19 @@ def _inject_prefixes(query: str, init_ns: Mapping[str, Any] | None) -> str:
     return "\n".join(prefix_lines + [query])
 
 
+def _query_text(query: Any, init_ns: Mapping[str, Any] | None) -> str:
+    """SPARQL text for the native engine, with ``init_ns`` declared.
+
+    A prepared query (``rdflib.plugins.sparql.prepareQuery``) carries parsed
+    algebra rather than text. Raising ``NotImplementedError`` makes
+    ``rdflib.Graph.query`` fall back to rdflib's own SPARQL engine, which
+    evaluates it through this store's triple lookups.
+    """
+    if not isinstance(query, str):
+        raise NotImplementedError("prepared queries are evaluated by rdflib's SPARQL engine")
+    return _inject_prefixes(query, init_ns)
+
+
 def _normalize_mode(mode: str) -> Mode:
     if mode not in {"auto", "rdf5d", "copy"}:
         raise ValueError(
@@ -424,7 +437,7 @@ class OntoEnvStore(_PrefixTable, Store):
         queryGraph: str,
         **kwargs: Any,
     ) -> Result:
-        query_text = _inject_prefixes(str(query), initNs)
+        query_text = _query_text(query, initNs)
         return self._backend.query(
             query_text,
             dict(initBindings) if initBindings else None,
@@ -607,7 +620,7 @@ class _ViewStore(_PrefixTable, Store):
         queryGraph: Any = None,
         **kwargs: Any,
     ) -> Result:
-        query_text = _inject_prefixes(str(query), initNs)
+        query_text = _query_text(query, initNs)
         bindings = dict(initBindings) if initBindings else None
         if self._scope is not None:
             return self._backend.query_scoped(query_text, list(self._scope), bindings)

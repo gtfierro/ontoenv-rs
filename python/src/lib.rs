@@ -1767,7 +1767,125 @@ fn dataset_named_graphs(dataset: &OxDataset) -> Vec<NamedOrBlankNode> {
         .collect()
 }
 
-fn query_results_to_python(py: Python<'_>, results: SpareQueryResults<'_>) -> PyResult<Py<PyAny>> {
+/// Whether `query` mentions `?name` or `$name` as a whole variable token.
+///
+/// Conservative: a match inside a string literal counts as a mention, which
+/// only means the binding is passed through to spareval as before.
+fn query_mentions_variable(query: &str, name: &str) -> bool {
+    let is_name_char = |c: char| c.is_alphanumeric() || c == '_' || c == '\u{B7}';
+    query.match_indices(name).any(|(start, _)| {
+        let sigil = query[..start].chars().next_back();
+        let next = query[start + name.len()..].chars().next();
+        matches!(sigil, Some('?' | '$')) && !next.is_some_and(is_name_char)
+    })
+}
+
+/// rdflib ``initBindings`` prepared for spareval.
+///
+/// rdflib pre-binds a variable wherever it occurs, whether or not the query
+/// projects it; pySHACL relies on this to bind ``$this`` in SPARQL
+/// constraints. spareval only accepts substitutions for variables visible at
+/// the top of the query, i.e. a SELECT's projection. Bound variables that a
+/// SELECT does not project are therefore added to its projection, so the
+/// binding reaches the pattern, and dropped again from the results
+/// (`hidden`). Bindings for variables the query never mentions are ignored,
+/// as rdflib does.
+struct InitBindings {
+    substitutions: Vec<(OxVariable, Term)>,
+    hidden: Vec<String>,
+}
+
+impl InitBindings {
+    fn new(
+        py: Python<'_>,
+        query_text: &str,
+        parsed: &mut spargebra::Query,
+        init_bindings: Option<HashMap<String, Py<PyAny>>>,
+    ) -> PyResult<Self> {
+        let mut substitutions = Vec::new();
+        let mut hidden = Vec::new();
+        let is_select = matches!(parsed, spargebra::Query::Select { .. });
+        for (name, term) in init_bindings.into_iter().flatten() {
+            let name = name.trim_start_matches(['?', '$']);
+            if !query_mentions_variable(query_text, name) {
+                continue;
+            }
+            let variable =
+                OxVariable::new(name).map_err(|e| anyhow_to_pyerr(anyhow!(e.to_string())))?;
+            let term = term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?;
+            let (spargebra::Query::Select { pattern, .. }
+            | spargebra::Query::Construct { pattern, .. }
+            | spargebra::Query::Describe { pattern, .. }
+            | spargebra::Query::Ask { pattern, .. }) = parsed;
+            let mut outermost = true;
+            project_bound_variable(pattern, &variable, &mut |added| {
+                // Only a SELECT's outermost projection shapes the result rows.
+                if std::mem::take(&mut outermost) && added && is_select {
+                    hidden.push(variable.as_str().to_string());
+                }
+            });
+            substitutions.push((variable, term));
+        }
+        Ok(Self {
+            substitutions,
+            hidden,
+        })
+    }
+
+    fn apply<'a>(&self, mut prepared: spareval::PreparedQuery<'a>) -> spareval::PreparedQuery<'a> {
+        for (variable, term) in &self.substitutions {
+            prepared = prepared.substitute_variable(variable.clone(), term.clone());
+        }
+        prepared
+    }
+}
+
+/// Add `variable` to every projection in `pattern`, subqueries included, so
+/// the pre-binding reaches each occurrence of it, as rdflib's does. Calls
+/// `on_project` with whether the variable was added, outermost projection
+/// first.
+fn project_bound_variable(
+    pattern: &mut spargebra::algebra::GraphPattern,
+    variable: &OxVariable,
+    on_project: &mut impl FnMut(bool),
+) {
+    use spargebra::algebra::GraphPattern;
+    match pattern {
+        GraphPattern::Project { inner, variables } => {
+            let added = !variables.contains(variable);
+            if added {
+                variables.push(variable.clone());
+            }
+            on_project(added);
+            project_bound_variable(inner, variable, on_project);
+        }
+        GraphPattern::Join { left, right }
+        | GraphPattern::LeftJoin { left, right, .. }
+        | GraphPattern::Union { left, right }
+        | GraphPattern::Minus { left, right } => {
+            project_bound_variable(left, variable, on_project);
+            project_bound_variable(right, variable, on_project);
+        }
+        GraphPattern::Filter { inner, .. }
+        | GraphPattern::Graph { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. }
+        | GraphPattern::Group { inner, .. }
+        | GraphPattern::Service { inner, .. } => {
+            project_bound_variable(inner, variable, on_project)
+        }
+        _ => {}
+    }
+}
+
+fn query_results_to_python(
+    py: Python<'_>,
+    results: SpareQueryResults<'_>,
+    hidden: &[String],
+) -> PyResult<Py<PyAny>> {
     let rdflib = PyModule::import(py, "rdflib")?;
     let query_mod = py.import("rdflib.query")?;
     let result = query_mod.getattr("Result")?;
@@ -1778,6 +1896,7 @@ fn query_results_to_python(py: Python<'_>, results: SpareQueryResults<'_>) -> Py
                 .variables()
                 .iter()
                 .map(|variable| variable.as_str().to_string())
+                .filter(|variable| !hidden.contains(variable))
                 .collect();
             let vars = variables
                 .iter()
@@ -2877,6 +2996,7 @@ impl PyRdfLibStoreBackend {
         let mut parsed = SparqlParser::new()
             .parse_query(query)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let bindings = InitBindings::new(py, query, &mut parsed, init_bindings)?;
         let evaluator = QueryEvaluator::new();
         let backend = self.backend_handle();
         match &backend {
@@ -2901,19 +3021,11 @@ impl PyRdfLibStoreBackend {
                         .dataset_mut()
                         .set_default_graph(vec![GraphName::DefaultGraph]);
                 }
-                if let Some(init_bindings) = init_bindings {
-                    for (variable, term) in init_bindings {
-                        prepared = prepared.substitute_variable(
-                            OxVariable::new(variable)
-                                .map_err(|e| anyhow_to_pyerr(anyhow!(e.to_string())))?,
-                            term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?,
-                        );
-                    }
-                }
+                prepared = bindings.apply(prepared);
                 let results = prepared
                     .execute(&dataset)
                     .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-                query_results_to_python(py, results)
+                query_results_to_python(py, results, &bindings.hidden)
             }
             RdfLibStoreBackend::EnvSnapshotRdf5d {
                 snapshot,
@@ -2958,15 +3070,7 @@ impl PyRdfLibStoreBackend {
                         .dataset_mut()
                         .set_default_graph(vec![GraphName::DefaultGraph]);
                 }
-                if let Some(init_bindings) = init_bindings {
-                    for (variable, term) in init_bindings {
-                        prepared = prepared.substitute_variable(
-                            OxVariable::new(variable)
-                                .map_err(|e| anyhow_to_pyerr(anyhow!(e.to_string())))?,
-                            term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?,
-                        );
-                    }
-                }
+                prepared = bindings.apply(prepared);
                 let results = match patch {
                     // Closure view: flatten the whole snapshot into one
                     // de-duplicated graph with the patch applied.
@@ -2992,7 +3096,7 @@ impl PyRdfLibStoreBackend {
                     }
                 }
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-                query_results_to_python(py, results)
+                query_results_to_python(py, results, &bindings.hidden)
             }
         }
     }
@@ -3076,6 +3180,7 @@ impl PyRdfLibStoreBackend {
         let mut parsed = SparqlParser::new()
             .parse_query(query)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
+        let bindings = InitBindings::new(py, query, &mut parsed, init_bindings)?;
         let evaluator = QueryEvaluator::new();
         let backend = self.backend_handle();
         let graph_names = backend.restrict_names(graph_names);
@@ -3094,19 +3199,11 @@ impl PyRdfLibStoreBackend {
                 prepared
                     .dataset_mut()
                     .set_default_graph(vec![GraphName::DefaultGraph]);
-                if let Some(init_bindings) = init_bindings {
-                    for (variable, term) in init_bindings {
-                        prepared = prepared.substitute_variable(
-                            OxVariable::new(variable)
-                                .map_err(|e| anyhow_to_pyerr(anyhow!(e.to_string())))?,
-                            term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?,
-                        );
-                    }
-                }
+                prepared = bindings.apply(prepared);
                 let results = prepared
                     .execute(&dataset)
                     .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-                query_results_to_python(py, results)
+                query_results_to_python(py, results, &bindings.hidden)
             }
             RdfLibStoreBackend::EnvSnapshotRdf5d {
                 snapshot, patch, ..
@@ -3119,15 +3216,7 @@ impl PyRdfLibStoreBackend {
                     scoped_view.rewrite_query(&mut parsed);
                 }
                 let mut prepared = evaluator.prepare(&parsed);
-                if let Some(init_bindings) = init_bindings {
-                    for (variable, term) in init_bindings {
-                        prepared = prepared.substitute_variable(
-                            OxVariable::new(variable)
-                                .map_err(|e| anyhow_to_pyerr(anyhow!(e.to_string())))?,
-                            term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?,
-                        );
-                    }
-                }
+                prepared = bindings.apply(prepared);
                 let named_graphs = snapshot_named_graphs(snapshot).map_err(anyhow_to_pyerr)?;
                 let scoped = filter_named_graphs(&named_graphs, &graph_names);
                 restrict_query_dataset(prepared.dataset_mut(), &scoped);
@@ -3168,7 +3257,7 @@ impl PyRdfLibStoreBackend {
                     }
                 }
                 .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-                query_results_to_python(py, results)
+                query_results_to_python(py, results, &bindings.hidden)
             }
         }
     }

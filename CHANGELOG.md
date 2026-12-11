@@ -4,6 +4,19 @@ All notable changes to this project are documented here. Releases follow [Semant
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- SPARQL `initBindings` on views and datasets now pre-bind a variable wherever
+  it occurs, as rdflib does, including variables the `SELECT` does not project
+  and occurrences inside subqueries. Previously these raised `ValueError: The
+  SPARQL query does not contains variable ?this in its SELECT projection`,
+  which broke pySHACL `sh:sparql` constraints on a `ViewGraph` data graph.
+  Bindings for variables the query never mentions are ignored.
+- Prepared queries (`rdflib.plugins.sparql.prepareQuery`) on views and
+  datasets are evaluated by rdflib's SPARQL engine instead of failing with a
+  parse error.
+
 ## [0.7.0-rc.2] — 2026-11-21
 
 ### Changed

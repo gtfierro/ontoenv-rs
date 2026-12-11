@@ -29,6 +29,7 @@ build-backend = "maturin"
 [dependency-groups]
 dev = [
     "maturin>=1.9.0",
+    "pyshacl>=0.30",
     "pytest>=8.3.5",
 ]
 

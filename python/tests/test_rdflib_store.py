@@ -510,26 +510,154 @@ def test_views_are_real_rdflib_graphs(tmp_path: Path, temporary: bool, kind: str
         env.close()
 
 
-def test_view_works_as_pyshacl_data_graph(tmp_path: Path) -> None:
-    pyshacl = pytest.importorskip("pyshacl")
+_SHAPES_TTL = """\
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ex: <urn:ex#> .
+<urn:data> a owl:Ontology .
+ex:ok a ex:Thing ; ex:size 3 .
+ex:missing a ex:Thing .
+ex:big a ex:Thing ; ex:size 9 .
+ex:Core a sh:NodeShape ; sh:targetNode ex:ok ;
+  sh:property [ sh:path ex:size ; sh:minCount 1 ] .
+ex:Sparql a sh:NodeShape ; sh:targetClass ex:Thing ;
+  sh:sparql [ sh:message "no size" ;
+    sh:select "SELECT $this WHERE { FILTER NOT EXISTS { $this <urn:ex#size> ?v } }" ] ;
+  sh:sparql [ sh:message "too big" ;
+    sh:select "SELECT ?value WHERE { $this <urn:ex#size> ?value . FILTER(?value > 5) }" ] .
+"""
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_view_works_as_pyshacl_data_graph(tmp_path: Path, temporary: bool) -> None:
+    import pyshacl
+    from rdflib.namespace import SH
+
     shapes = tmp_path / "shapes.ttl"
-    shapes.write_text(
-        "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n"
-        "@prefix sh: <http://www.w3.org/ns/shacl#> .\n"
-        "@prefix dep: <urn:dep#> .\n"
-        "<urn:dep> a owl:Ontology .\n"
-        "dep:x dep:p dep:y .\n"
-        "dep:S a sh:NodeShape ; sh:targetNode dep:x ;\n"
-        "  sh:property [ sh:path dep:p ; sh:minCount 1 ] .\n"
-    )
-    env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    shapes.write_text(_SHAPES_TTL)
+    if temporary:
+        env = OntoEnv(temporary=True, offline=True)
+    else:
+        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
     try:
         env.add(str(shapes))
         env.flush()
-        view, _ = env.get_closure("urn:dep")
+        view, _ = env.get_closure("urn:data")
         # pySHACL writes system triples into its *shapes* graph, so shapes
         # must be a mutable copy; the read-only view works as the data graph.
-        conforms, _, _ = pyshacl.validate(view, shacl_graph=env.copy_graph("urn:dep"))
-        assert conforms
+        # sh:sparql binds $this through initBindings, projected or not.
+        conforms, report, _ = pyshacl.validate(view, shacl_graph=env.copy_graph("urn:data"))
+        copied, _ = env.copy_closure("urn:data")
+        expected, expected_report, _ = pyshacl.validate(
+            copied, shacl_graph=env.copy_graph("urn:data")
+        )
+        assert not conforms and not expected
+
+        def violations(graph: Graph) -> set[tuple[object, object]]:
+            return {
+                (graph.value(result, SH.focusNode), graph.value(result, SH.resultMessage))
+                for result in graph.subjects(SH.resultSeverity, SH.Violation)
+            }
+
+        ex = "urn:ex#"
+        assert violations(report) == violations(expected_report) == {
+            (URIRef(ex + "missing"), Literal("no size")),
+            (URIRef(ex + "big"), Literal("too big")),
+        }
+    finally:
+        env.close()
+
+
+def _query_targets(env: OntoEnv) -> dict[str, object]:
+    closure, _ = env.get_closure("urn:root")
+    union, _ = env.get_union(["urn:root", "urn:dep"])
+    return {"closure": closure, "union": union, "dataset": env.get_dataset()}
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+@pytest.mark.parametrize("target", ["closure", "union", "dataset"])
+def test_query_init_bindings_follow_rdflib(tmp_path: Path, temporary: bool, target: str) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    root, dep = _write_import_pair(src)
+    if temporary:
+        env = OntoEnv(temporary=True, offline=True)
+    else:
+        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    try:
+        env.add(str(dep))
+        env.add(str(root))
+        env.flush()
+        graph = _query_targets(env)[target]
+        default_union = "GRAPH ?g { ?s ?p ?o }" if target == "dataset" else "?s ?p ?o"
+        dep_x = URIRef("urn:dep#x")
+
+        # Bound but not projected: restricts the pattern, absent from results.
+        result = graph.query(
+            f"SELECT ?o WHERE {{ {default_union} }}", initBindings={"s": dep_x}
+        )
+        assert [str(v) for v in result.vars] == ["o"]
+        assert [row.o for row in result] == [URIRef("urn:dep#y")]
+
+        # Projected binding is still returned as a column.
+        result = graph.query(
+            f"SELECT ?s ?o WHERE {{ {default_union} }}", initBindings={"s": dep_x}
+        )
+        assert [(row.s, row.o) for row in result] == [(dep_x, URIRef("urn:dep#y"))]
+
+        # Under solution modifiers, and visible inside FILTER NOT EXISTS.
+        result = graph.query(
+            f"SELECT DISTINCT ?o WHERE {{ {default_union} "
+            "FILTER NOT EXISTS { ?s <urn:none> ?x } } ORDER BY ?o LIMIT 5",
+            initBindings={"s": dep_x},
+        )
+        assert [row.o for row in result] == [URIRef("urn:dep#y")]
+
+        # Also inside a subquery that does not project it.
+        result = graph.query(
+            f"SELECT ?o WHERE {{ {{ SELECT ?o WHERE {{ {default_union} }} }} }}",
+            initBindings={"s": dep_x},
+        )
+        assert [row.o for row in result] == [URIRef("urn:dep#y")]
+
+        # Bindings for variables the query never mentions are ignored.
+        result = graph.query(
+            f"SELECT ?o WHERE {{ {default_union} }}",
+            initBindings={"s": dep_x, "unused": dep_x},
+        )
+        assert [row.o for row in result] == [URIRef("urn:dep#y")]
+        assert graph.query(f"ASK {{ {default_union} }}", initBindings={"s": dep_x}).askAnswer
+        assert not graph.query(
+            f"ASK {{ {default_union} }}", initBindings={"s": URIRef("urn:none")}
+        ).askAnswer
+    finally:
+        env.close()
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+@pytest.mark.parametrize("target", ["closure", "union", "dataset"])
+def test_prepared_queries_use_rdflib_engine(tmp_path: Path, temporary: bool, target: str) -> None:
+    from rdflib.plugins.sparql import prepareQuery
+
+    src = tmp_path / "src"
+    src.mkdir()
+    root, dep = _write_import_pair(src)
+    if temporary:
+        env = OntoEnv(temporary=True, offline=True)
+    else:
+        env = OntoEnv(path=tmp_path / "env", recreate=True, offline=True)
+    try:
+        env.add(str(dep))
+        env.add(str(root))
+        env.flush()
+        graph = _query_targets(env)[target]
+        pattern = "GRAPH ?g { ?s dep:p ?o }" if target == "dataset" else "?s dep:p ?o"
+        prepared = prepareQuery(
+            f"SELECT ?o WHERE {{ {pattern} }}", initNs={"dep": "urn:dep#"}
+        )
+        expected = graph.query(f"PREFIX dep: <urn:dep#> SELECT ?o WHERE {{ {pattern} }}")
+        result = graph.query(prepared, initBindings={"s": URIRef("urn:dep#x")})
+        assert [row.o for row in result] == [URIRef("urn:dep#y")]
+        assert {row.o for row in graph.query(prepared)} == {row.o for row in expected}
     finally:
         env.close()
