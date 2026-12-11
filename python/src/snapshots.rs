@@ -129,15 +129,14 @@ impl PyEnvironmentSnapshot {
             .iter()
             .map(GraphIdentifier::to_uri_string)
             .collect();
-        Ok(PyRdfLibStoreBackend {
-            backend: Arc::new(Mutex::new(RdfLibStoreBackend::EnvSnapshotRdf5d {
+        Ok(PyRdfLibStoreBackend::from_backend(
+            RdfLibStoreBackend::EnvSnapshotRdf5d {
                 store_path: inner.config().root.join(".ontoenv-snapshots"),
                 snapshot: inner.rdf(),
                 scope: Some(Arc::new(names)),
                 patch: None,
-            })),
-            term_cache: Arc::new(Mutex::new(HashMap::new())),
-        })
+            },
+        ))
     }
     /// Fixed dataset selection. None selects all graphs; [] selects none.
     #[pyo3(signature = (uris = None))]

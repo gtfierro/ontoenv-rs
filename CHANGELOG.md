@@ -22,6 +22,15 @@ All notable changes to this project are documented here. Releases follow [Semant
   `namespaces`, so `view.namespaces()` type-checks.
 - `OntoEnv.is_canonical_iri()` is exposed in Python, as the stub documented.
 
+### Performance
+- SPARQL queries on views and datasets of temporary and `graph_store=`
+  environments no longer copy the whole dataset per query. The merged
+  default graph a view queries is built once and reused (an `ASK` on the
+  Brick 1.3 closure: about 550ms per query before, about 30ms after the
+  first); queries that need no merged default graph skip the copy.
+- `len()` of a `ViewGraph` is cached, so `repr(view)` and `if view:` no
+  longer count every triple each time.
+
 ## [0.7.0-rc.2] — 2026-11-21
 
 ### Changed

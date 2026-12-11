@@ -46,7 +46,8 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::SystemTime;
 
 thread_local! {
@@ -2101,9 +2102,42 @@ fn materialize_union_default(dataset: &mut OxDataset, names: &[NamedOrBlankNode]
     }
 }
 
+/// The union default graph a materialized backend last built for a query.
+///
+/// SPARQL's default graph is the set union of the selected graphs, so the
+/// materialized backend copies their triples into one default graph. A view
+/// queries the same scope every time, so its queries share one copy instead
+/// of cloning the whole dataset per query. The entry is keyed on the source
+/// dataset, held weakly so a rebind invalidates it, and the graph names.
+#[derive(Default)]
+struct UnionDefaultCache {
+    entry: Option<(Weak<OxDataset>, Vec<NamedOrBlankNode>, Arc<OxDataset>)>,
+}
+
+impl UnionDefaultCache {
+    fn get_or_build(
+        &mut self,
+        dataset: &Arc<OxDataset>,
+        names: &[NamedOrBlankNode],
+    ) -> Arc<OxDataset> {
+        if let Some((source, cached_names, merged)) = &self.entry {
+            if source.ptr_eq(&Arc::downgrade(dataset)) && cached_names == names {
+                return merged.clone();
+            }
+        }
+        let mut merged = (**dataset).clone();
+        materialize_union_default(&mut merged, names);
+        let merged = Arc::new(merged);
+        self.entry = Some((Arc::downgrade(dataset), names.to_vec(), merged.clone()));
+        merged
+    }
+}
+
 #[pyclass(name = "_RdfLibStoreBackend")]
 struct PyRdfLibStoreBackend {
     backend: Arc<Mutex<RdfLibStoreBackend>>,
+    generation: Arc<AtomicU64>,
+    union_default: Arc<Mutex<UnionDefaultCache>>,
     /// Persistent term-id → rdflib-term cache, shared across every `triples()`
     /// iterator returned by this backend. The first scan over a snapshot
     /// materializes each distinct term once; later scans skip rdflib's
@@ -2127,16 +2161,44 @@ impl PyRdfLibStoreBackend {
     fn backend_handle(&self) -> RdfLibStoreBackend {
         self.backend.lock_detached().unwrap().clone()
     }
+
+    /// Point this backend at other data, invalidating per-data caches.
+    fn rebind(&self, new_backend: RdfLibStoreBackend) {
+        let mut backend = self.backend.lock_detached().unwrap();
+        *backend = new_backend;
+        // Term ids are snapshot-specific; a new snapshot invalidates the cache.
+        self.term_cache.lock_detached().unwrap().clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn from_backend(backend: RdfLibStoreBackend) -> Self {
+        Self {
+            backend: Arc::new(Mutex::new(backend)),
+            generation: Arc::default(),
+            union_default: Arc::default(),
+            term_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// `dataset` with the union of `names` as its default graph; see
+    /// [`UnionDefaultCache`]. Built without holding the interpreter.
+    fn union_default_dataset(
+        &self,
+        py: Python<'_>,
+        dataset: &Arc<OxDataset>,
+        names: Vec<NamedOrBlankNode>,
+    ) -> Arc<OxDataset> {
+        let cache = self.union_default.clone();
+        let dataset = dataset.clone();
+        py.detach(move || cache.lock().unwrap().get_or_build(&dataset, &names))
+    }
 }
 
 #[pymethods]
 impl PyRdfLibStoreBackend {
     #[new]
     fn new() -> Self {
-        Self {
-            backend: Arc::new(Mutex::new(RdfLibStoreBackend::default())),
-            term_cache: Arc::new(Mutex::new(HashMap::new())),
-        }
+        Self::from_backend(RdfLibStoreBackend::default())
     }
 
     /// Bind this store to an in-memory snapshot built from a Python-supplied
@@ -2167,12 +2229,9 @@ impl PyRdfLibStoreBackend {
                 .map_err(anyhow_to_pyerr)?;
             dataset.insert(&Quad::new(subject, predicate, object, graph_name));
         }
-        let mut backend = self.backend.lock_detached().unwrap();
-        *backend = RdfLibStoreBackend::EnvSnapshotMaterialized {
+        self.rebind(RdfLibStoreBackend::EnvSnapshotMaterialized {
             dataset: Arc::new(dataset),
-        };
-        // Term ids are snapshot-specific; a new snapshot invalidates the cache.
-        self.term_cache.lock_detached().unwrap().clear();
+        });
         Ok(())
     }
 
@@ -2214,12 +2273,9 @@ impl PyRdfLibStoreBackend {
         }
         drop(guard);
 
-        let mut backend = self.backend.lock_detached().unwrap();
-        *backend = RdfLibStoreBackend::EnvSnapshotMaterialized {
+        self.rebind(RdfLibStoreBackend::EnvSnapshotMaterialized {
             dataset: Arc::new(dataset),
-        };
-        // Term ids are snapshot-specific; a new snapshot invalidates the cache.
-        self.term_cache.lock_detached().unwrap().clear();
+        });
         Ok(())
     }
 
@@ -2230,16 +2286,21 @@ impl PyRdfLibStoreBackend {
         // Eagerly build permutation indexes so the cost is paid once at bind
         // time, not billed to the first query of each pattern shape.
         snapshot.build_indexes();
-        let mut backend = self.backend.lock_detached().unwrap();
-        *backend = RdfLibStoreBackend::EnvSnapshotRdf5d {
+        self.rebind(RdfLibStoreBackend::EnvSnapshotRdf5d {
             store_path: PathBuf::from(store_path),
             snapshot: Arc::new(snapshot),
             scope: None,
             patch: None,
-        };
-        // Term ids are snapshot-specific; a new snapshot invalidates the cache.
-        self.term_cache.lock_detached().unwrap().clear();
+        });
         Ok(())
+    }
+
+    /// Counter bumped each time this backend is rebound to other data.
+    ///
+    /// Read-only views cache derived values (such as their length) against
+    /// it; views over a temporary env's shared backend follow its rebinds.
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     fn backend_kind(&self) -> String {
@@ -3001,29 +3062,29 @@ impl PyRdfLibStoreBackend {
         let backend = self.backend_handle();
         match &backend {
             RdfLibStoreBackend::EnvSnapshotMaterialized { dataset } => {
-                let mut dataset = (**dataset).clone();
-                let named_graphs = dataset_named_graphs(&dataset);
+                let named_graphs = dataset_named_graphs(dataset);
                 let mut prepared = evaluator.prepare(&parsed);
                 if parsed.dataset().is_none() {
                     apply_query_graph_selection!(&mut prepared, query_graph, &named_graphs);
                 }
                 restrict_query_dataset(prepared.dataset_mut(), &named_graphs);
-                if parsed.dataset().is_some()
+                let dataset = if parsed.dataset().is_some()
                     || query_graph.is_some_and(|graph| {
                         graph
                             .extract::<String>()
                             .is_ok_and(|name| name == "__UNION__")
-                    })
-                {
+                    }) {
                     let defaults = named_default_graphs(prepared.dataset_mut());
-                    materialize_union_default(&mut dataset, &defaults);
                     prepared
                         .dataset_mut()
                         .set_default_graph(vec![GraphName::DefaultGraph]);
-                }
+                    self.union_default_dataset(py, dataset, defaults)
+                } else {
+                    dataset.clone()
+                };
                 prepared = bindings.apply(prepared);
                 let results = prepared
-                    .execute(&dataset)
+                    .execute(&*dataset)
                     .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
                 query_results_to_python(py, results, &bindings.hidden)
             }
@@ -3186,8 +3247,7 @@ impl PyRdfLibStoreBackend {
         let graph_names = backend.restrict_names(graph_names);
         match &backend {
             RdfLibStoreBackend::EnvSnapshotMaterialized { dataset } => {
-                let mut dataset = (**dataset).clone();
-                let scoped = filter_named_graphs(&dataset_named_graphs(&dataset), &graph_names);
+                let scoped = filter_named_graphs(&dataset_named_graphs(dataset), &graph_names);
                 let mut prepared = evaluator.prepare(&parsed);
                 restrict_query_dataset(prepared.dataset_mut(), &scoped);
                 let defaults = if parsed.dataset().is_none() {
@@ -3195,13 +3255,13 @@ impl PyRdfLibStoreBackend {
                 } else {
                     named_default_graphs(prepared.dataset_mut())
                 };
-                materialize_union_default(&mut dataset, &defaults);
+                let dataset = self.union_default_dataset(py, dataset, defaults);
                 prepared
                     .dataset_mut()
                     .set_default_graph(vec![GraphName::DefaultGraph]);
                 prepared = bindings.apply(prepared);
                 let results = prepared
-                    .execute(&dataset)
+                    .execute(&*dataset)
                     .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
                 query_results_to_python(py, results, &bindings.hidden)
             }
@@ -3363,15 +3423,14 @@ impl PyRdfLibStoreBackend {
                     config.rewrite_sh_prefixes,
                 )
                 .map_err(r5error_to_pyerr)?;
-                Ok(Some(PyRdfLibStoreBackend {
-                    backend: Arc::new(Mutex::new(RdfLibStoreBackend::EnvSnapshotRdf5d {
+                Ok(Some(PyRdfLibStoreBackend::from_backend(
+                    RdfLibStoreBackend::EnvSnapshotRdf5d {
                         store_path: store_path.clone(),
                         snapshot: snapshot.clone(),
                         scope: Some(Arc::new(config.closure_iris.clone())),
                         patch: Some(patch),
-                    })),
-                    term_cache: Arc::new(Mutex::new(HashMap::new())),
-                }))
+                    },
+                )))
             }
             RdfLibStoreBackend::EnvSnapshotMaterialized { .. } => {
                 Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
@@ -5841,12 +5900,9 @@ impl OntoEnv {
         };
         let backend = Py::new(
             py,
-            PyRdfLibStoreBackend {
-                backend: Arc::new(Mutex::new(RdfLibStoreBackend::EnvSnapshotMaterialized {
-                    dataset: materialized_dataset,
-                })),
-                term_cache: Arc::new(Mutex::new(HashMap::new())),
-            },
+            PyRdfLibStoreBackend::from_backend(RdfLibStoreBackend::EnvSnapshotMaterialized {
+                dataset: materialized_dataset,
+            }),
         )?
         .into_any();
         let view = instantiate_view_graph(py, backend, &names, namespaces)?;

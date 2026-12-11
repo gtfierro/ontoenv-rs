@@ -661,3 +661,28 @@ def test_prepared_queries_use_rdflib_engine(tmp_path: Path, temporary: bool, tar
         assert {row.o for row in graph.query(prepared)} == {row.o for row in expected}
     finally:
         env.close()
+
+
+def test_view_len_is_cached_until_backend_rebind(tmp_path: Path) -> None:
+    from ontoenv import ViewGraph
+
+    src = tmp_path / "src"
+    src.mkdir()
+    _, dep = _write_import_pair(src)
+    env = OntoEnv(temporary=True, offline=True)
+    try:
+        env.add(str(dep))
+        dataset = env.get_dataset()
+        # Temporary envs rebind a dataset's backend in place on refresh; a
+        # view sharing that backend must not keep serving the old length.
+        view = ViewGraph(dataset.store._backend, ("urn:dep",))
+        assert len(view) == 2
+        assert len(view) == 2  # served from the cache
+
+        dep.write_text(dep.read_text() + "<urn:dep#x> <urn:dep#p> <urn:dep#z> .\n")
+        env.add(str(dep), overwrite=True)
+        refresh_dataset_from_env(dataset, env)
+        assert len(view) == len(set(view)) == 3
+        assert bool(view)
+    finally:
+        env.close()

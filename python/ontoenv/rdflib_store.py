@@ -542,6 +542,7 @@ class _ViewStore(_PrefixTable, Store):
         super().__init__()
         self._backend = backend
         self._scope = scope
+        self._len: tuple[int, int] | None = None  # (backend generation, length)
         self._init_prefixes()
 
     def open(self, configuration: str | tuple[str, str] | None, create: bool = False) -> int:
@@ -602,9 +603,16 @@ class _ViewStore(_PrefixTable, Store):
                 yield triple, iter(())
 
     def __len__(self, context: Any = None) -> int:
-        if self._scope is not None:
-            return self._backend.len_in_graphs(list(self._scope))
-        return self._backend.len(None)
+        # Counting de-duplicates the whole scope, so cache it. The data only
+        # changes when the shared backend is rebound (temporary envs).
+        generation = self._backend.generation()
+        if self._len is None or self._len[0] != generation:
+            if self._scope is not None:
+                length = self._backend.len_in_graphs(list(self._scope))
+            else:
+                length = self._backend.len(None)
+            self._len = (generation, length)
+        return self._len[1]
 
     def contains(self, triple: tuple[Any, Any, Any]) -> bool:
         s, p, o = triple
