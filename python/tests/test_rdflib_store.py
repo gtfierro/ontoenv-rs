@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pickle
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -492,6 +493,18 @@ def test_view_pickle_round_trip(tmp_path: Path, temporary: bool, kind: str) -> N
     assert len(restored) == len(triples)
     assert set(restored.query(named_triples)) == named
     assert restored.query('ASK { <urn:shared> <urn:label> "shared"@en }').askAnswer
+    if kind == "closure":
+        for clause, expected in [
+            ("FROM <urn:root>", True),
+            ("FROM <urn:missing>", False),
+            ("FROM NAMED <urn:root>", False),
+        ]:
+            query = f"ASK {clause} {{ ?s <urn:label> ?o }}"
+            assert view.query(query).askAnswer is expected
+            assert restored.query(query).askAnswer is expected
+        query = "ASK FROM <urn:root> { GRAPH <urn:root> { ?s ?p ?o } }"
+        assert not view.query(query).askAnswer
+        assert not restored.query(query).askAnswer
     assert dict(restored.namespaces()) == namespaces
     with pytest.raises(ValueError, match="read-only"):
         restored.remove((None, None, None))
@@ -506,6 +519,8 @@ def test_views_are_real_rdflib_graphs(tmp_path: Path, temporary: bool, kind: str
     src = tmp_path / "src"
     src.mkdir()
     root, dep = _write_import_pair(src)
+    with dep.open("a") as ttl:
+        ttl.write("<urn:shared> <urn:other> 1, 2 . <urn:another> <urn:other> 1 .\n")
     if temporary:
         env = OntoEnv(temporary=True, offline=True)
     else:
@@ -528,6 +543,14 @@ def test_views_are_real_rdflib_graphs(tmp_path: Path, temporary: bool, kind: str
         assert list(view.triples((dep_ns.x, dep_ns.p | dep_ns.q, None)))
         assert list(view.triples((dep_ns.x, dep_ns.p * OneOrMore, None)))
         assert view.qname(dep_ns.x) == "dep:x"
+
+        reference = Graph()
+        reference += view
+        for accessor in ("subjects", "predicates", "objects"):
+            for unique in (True, False):
+                assert Counter(getattr(view, accessor)(unique=unique)) == Counter(
+                    getattr(reference, accessor)(unique=unique)
+                )
 
         # operators round-trip through rdflib
         assert len(Graph() + view) == len(view)
@@ -660,6 +683,11 @@ def test_query_init_bindings_follow_rdflib(tmp_path: Path, temporary: bool, targ
         )
         assert [row.o for row in result] == [URIRef("urn:dep#y")]
 
+        assert graph.query("ASK { FILTER(BOUND(?x)) }", initBindings={"x": dep_x}).askAnswer
+        exists = f"ASK {{ FILTER EXISTS {{ {{ SELECT ?o WHERE {{ {default_union} }} }} }} }}"
+        assert graph.query(exists, initBindings={"s": dep_x}).askAnswer
+        assert not graph.query(exists, initBindings={"s": URIRef("urn:none")}).askAnswer
+
         # Also inside a subquery that does not project it.
         result = graph.query(
             f"SELECT ?o WHERE {{ {{ SELECT ?o WHERE {{ {default_union} }} }} }}",
@@ -683,7 +711,7 @@ def test_query_init_bindings_follow_rdflib(tmp_path: Path, temporary: bool, targ
 
 @pytest.mark.parametrize("temporary", [False, True])
 @pytest.mark.parametrize("target", ["closure", "union", "dataset"])
-def test_prepared_queries_use_rdflib_engine(tmp_path: Path, temporary: bool, target: str) -> None:
+def test_prepared_queries_respect_graph_scope(tmp_path: Path, temporary: bool, target: str) -> None:
     from rdflib.plugins.sparql import prepareQuery
 
     src = tmp_path / "src"
@@ -706,6 +734,22 @@ def test_prepared_queries_use_rdflib_engine(tmp_path: Path, temporary: bool, tar
         result = graph.query(prepared, initBindings={"s": URIRef("urn:dep#x")})
         assert [row.o for row in result] == [URIRef("urn:dep#y")]
         assert {row.o for row in graph.query(prepared)} == {row.o for row in expected}
+
+        named = "urn:dep" if target != "closure" else "urn:root"
+        scoped_queries = [
+            (f"ASK FROM <{named}> {{ ?s <urn:dep#p> ?o }}", True),
+            ("ASK FROM <urn:missing> { ?s ?p ?o }", False),
+            (f"ASK {{ GRAPH <{named}> {{ ?s <urn:dep#p> ?o }} }}", True),
+            ("ASK { GRAPH <urn:missing> { ?s ?p ?o } }", False),
+        ]
+        for query, expected_answer in scoped_queries:
+            assert graph.query(query).askAnswer is expected_answer
+            assert graph.query(prepareQuery(query)).askAnswer is expected_answer
+        relative = prepareQuery(
+            "SELECT (<dep> AS ?o) WHERE {}", base="https://example.org/"
+        )
+        assert list(graph.query(relative)) == [(URIRef("https://example.org/dep"),)]
+        assert set(graph.query(prepared, initNs={"dep": "urn:other#"})) == set(expected)
     finally:
         env.close()
 

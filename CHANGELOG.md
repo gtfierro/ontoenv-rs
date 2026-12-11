@@ -21,9 +21,13 @@ All notable changes to this project are documented here. Releases follow [Semant
   SPARQL query does not contains variable ?this in its SELECT projection`,
   which broke pySHACL `sh:sparql` constraints on a `ViewGraph` data graph.
   Bindings for variables the query never mentions are ignored.
-- Prepared queries (`rdflib.plugins.sparql.prepareQuery`) on views and
-  datasets are evaluated by rdflib's SPARQL engine instead of failing with a
-  parse error.
+- Views and datasets run queries from `rdflib.plugins.sparql.prepareQuery`
+  with their preparation-time prefixes and base IRI. `FROM`, `FROM NAMED`
+  and `GRAPH` select the same data as the equivalent text query.
+- A managed closure exposes its flattened root as its only named graph.
+  Explicit dataset clauses give the same results before and after pickling.
+- `ViewGraph.subjects()`, `predicates()` and `objects()` preserve repeated
+  terms by default and deduplicate when called with `unique=True`, as in RDFLib.
 - The package now ships its type information (`ontoenv/_native.pyi` and
   `py.typed`); previously the stub was not included in the wheel. The stub
   no longer describes `ViewGraph` as a non-`Graph` class with a `dict`
@@ -38,6 +42,8 @@ All notable changes to this project are documented here. Releases follow [Semant
   first); queries that need no merged default graph skip the copy.
 - `len()` of a `ViewGraph` is cached, so `repr(view)` and `if view:` no
   longer count every triple each time.
+- Materialized unions reuse the merged default graph whenever the selected
+  set of graph names is the same, regardless of iteration order.
 
 ## [0.7.0-rc.2] — 2026-11-21
 

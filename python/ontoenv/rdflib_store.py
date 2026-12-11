@@ -49,15 +49,16 @@ def _inject_prefixes(query: str, init_ns: Mapping[str, Any] | None) -> str:
 
 
 def _query_text(query: Any, init_ns: Mapping[str, Any] | None) -> str:
-    """SPARQL text for the native engine, with ``init_ns`` declared.
-
-    A prepared query (``rdflib.plugins.sparql.prepareQuery``) carries parsed
-    algebra rather than text. Raising ``NotImplementedError`` makes
-    ``rdflib.Graph.query`` fall back to rdflib's own SPARQL engine, which
-    evaluates it through this store's triple lookups.
-    """
+    """Recover the source and resolution context captured by RDFLib's prepareQuery."""
     if not isinstance(query, str):
-        raise NotImplementedError("prepared queries are evaluated by rdflib's SPARQL engine")
+        original = getattr(query, "_original_args", None)
+        if original is None:
+            raise NotImplementedError("this query object has no SPARQL source")
+        source, _, base = original
+        # RDFLib resolves prepared names at preparation time. Later bindings
+        # on the calling graph must not change the meaning of the query.
+        query = _inject_prefixes(source, dict(query.prologue.namespace_manager.namespaces()))
+        return f"BASE <{base}>\n{query}" if base else query
     return _inject_prefixes(query, init_ns)
 
 
@@ -639,17 +640,25 @@ class ViewGraph(Graph):
     # -- fast scoped accessors (fall back to rdflib for paths) --
 
     def subjects(self, predicate: Any = None, object: Any = None, unique: bool = False):  # type: ignore[override]
-        if self._scope is not None and not isinstance(predicate, RdflibPath) and not isinstance(object, (list, tuple)):
+        if (
+            unique and self._scope is not None
+            and not isinstance(predicate, RdflibPath)
+            and not isinstance(object, (list, tuple))
+        ):
             return iter(self._backend.subjects_scoped(list(self._scope), predicate, object))
         return super().subjects(predicate, object, unique)
 
     def predicates(self, subject: Any = None, object: Any = None, unique: bool = False):  # type: ignore[override]
-        if self._scope is not None:
+        if unique and self._scope is not None:
             return iter(self._backend.predicates_scoped(list(self._scope), subject, object))
         return super().predicates(subject, object, unique)
 
     def objects(self, subject: Any = None, predicate: Any = None, unique: bool = False):  # type: ignore[override]
-        if self._scope is not None and not isinstance(predicate, RdflibPath) and not isinstance(subject, (list, tuple)):
+        if (
+            unique and self._scope is not None
+            and not isinstance(predicate, RdflibPath)
+            and not isinstance(subject, (list, tuple))
+        ):
             return iter(self._backend.objects_scoped(list(self._scope), subject, predicate))
         return super().objects(subject, predicate, unique)
 

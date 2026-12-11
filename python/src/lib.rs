@@ -1,5 +1,7 @@
+mod bindings;
 mod snapshots;
 use anyhow::{anyhow, Error, Result};
+use bindings::InitBindings;
 use ontoenv::api::{
     find_ontoenv_root_from, ConnectSync, OntoEnv as OntoEnvRs, ResolveTarget, SyncMode, SyncReport,
 };
@@ -24,7 +26,7 @@ use oxigraph::model::{
     BlankNode, Graph as OxigraphGraph, GraphName, Literal, NamedNode, NamedNodeRef,
     NamedOrBlankNode, NamedOrBlankNodeRef, Quad, Term, TermRef, Triple, TripleRef,
 };
-use oxrdf::{Dataset as OxDataset, Variable as OxVariable};
+use oxrdf::Dataset as OxDataset;
 #[cfg(not(feature = "cli"))]
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::{
@@ -36,7 +38,7 @@ use pyo3::{
 };
 use rand::random;
 use rdf5d::{snapshot::GroupedScan, DecodedTerm, Pattern, Scope, Snapshot};
-use spareval::{QueryEvaluator, QueryResults as SpareQueryResults};
+use spareval::QueryResults as SpareQueryResults;
 use spargebra::SparqlParser;
 use std::borrow::{Borrow, Cow};
 use std::cell::Cell;
@@ -1766,120 +1768,6 @@ fn dataset_named_graphs(dataset: &OxDataset) -> Vec<NamedOrBlankNode> {
         .collect()
 }
 
-/// Whether `query` mentions `?name` or `$name` as a whole variable token.
-///
-/// Conservative: a match inside a string literal counts as a mention, which
-/// only means the binding is passed through to spareval as before.
-fn query_mentions_variable(query: &str, name: &str) -> bool {
-    let is_name_char = |c: char| c.is_alphanumeric() || c == '_' || c == '\u{B7}';
-    query.match_indices(name).any(|(start, _)| {
-        let sigil = query[..start].chars().next_back();
-        let next = query[start + name.len()..].chars().next();
-        matches!(sigil, Some('?' | '$')) && !next.is_some_and(is_name_char)
-    })
-}
-
-/// rdflib ``initBindings`` prepared for spareval.
-///
-/// rdflib pre-binds a variable wherever it occurs, whether or not the query
-/// projects it; pySHACL relies on this to bind ``$this`` in SPARQL
-/// constraints. spareval only accepts substitutions for variables visible at
-/// the top of the query, i.e. a SELECT's projection. Bound variables that a
-/// SELECT does not project are therefore added to its projection, so the
-/// binding reaches the pattern, and dropped again from the results
-/// (`hidden`). Bindings for variables the query never mentions are ignored,
-/// as rdflib does.
-struct InitBindings {
-    substitutions: Vec<(OxVariable, Term)>,
-    hidden: Vec<String>,
-}
-
-impl InitBindings {
-    fn new(
-        py: Python<'_>,
-        query_text: &str,
-        parsed: &mut spargebra::Query,
-        init_bindings: Option<HashMap<String, Py<PyAny>>>,
-    ) -> PyResult<Self> {
-        let mut substitutions = Vec::new();
-        let mut hidden = Vec::new();
-        let is_select = matches!(parsed, spargebra::Query::Select { .. });
-        for (name, term) in init_bindings.into_iter().flatten() {
-            let name = name.trim_start_matches(['?', '$']);
-            if !query_mentions_variable(query_text, name) {
-                continue;
-            }
-            let variable =
-                OxVariable::new(name).map_err(|e| anyhow_to_pyerr(anyhow!(e.to_string())))?;
-            let term = term_from_python(term.bind(py)).map_err(anyhow_to_pyerr)?;
-            let (spargebra::Query::Select { pattern, .. }
-            | spargebra::Query::Construct { pattern, .. }
-            | spargebra::Query::Describe { pattern, .. }
-            | spargebra::Query::Ask { pattern, .. }) = parsed;
-            let mut outermost = true;
-            project_bound_variable(pattern, &variable, &mut |added| {
-                // Only a SELECT's outermost projection shapes the result rows.
-                if std::mem::take(&mut outermost) && added && is_select {
-                    hidden.push(variable.as_str().to_string());
-                }
-            });
-            substitutions.push((variable, term));
-        }
-        Ok(Self {
-            substitutions,
-            hidden,
-        })
-    }
-
-    fn apply<'a>(&self, mut prepared: spareval::PreparedQuery<'a>) -> spareval::PreparedQuery<'a> {
-        for (variable, term) in &self.substitutions {
-            prepared = prepared.substitute_variable(variable.clone(), term.clone());
-        }
-        prepared
-    }
-}
-
-/// Add `variable` to every projection in `pattern`, subqueries included, so
-/// the pre-binding reaches each occurrence of it, as rdflib's does. Calls
-/// `on_project` with whether the variable was added, outermost projection
-/// first.
-fn project_bound_variable(
-    pattern: &mut spargebra::algebra::GraphPattern,
-    variable: &OxVariable,
-    on_project: &mut impl FnMut(bool),
-) {
-    use spargebra::algebra::GraphPattern;
-    match pattern {
-        GraphPattern::Project { inner, variables } => {
-            let added = !variables.contains(variable);
-            if added {
-                variables.push(variable.clone());
-            }
-            on_project(added);
-            project_bound_variable(inner, variable, on_project);
-        }
-        GraphPattern::Join { left, right }
-        | GraphPattern::LeftJoin { left, right, .. }
-        | GraphPattern::Union { left, right }
-        | GraphPattern::Minus { left, right } => {
-            project_bound_variable(left, variable, on_project);
-            project_bound_variable(right, variable, on_project);
-        }
-        GraphPattern::Filter { inner, .. }
-        | GraphPattern::Graph { inner, .. }
-        | GraphPattern::Extend { inner, .. }
-        | GraphPattern::OrderBy { inner, .. }
-        | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. }
-        | GraphPattern::Group { inner, .. }
-        | GraphPattern::Service { inner, .. } => {
-            project_bound_variable(inner, variable, on_project)
-        }
-        _ => {}
-    }
-}
-
 fn query_results_to_python(
     py: Python<'_>,
     results: SpareQueryResults<'_>,
@@ -2066,7 +1954,7 @@ fn query_default_view<'a>(
     rdf5d::View::from_names(snapshot, &names)
 }
 
-fn materialize_union_default(dataset: &mut OxDataset, names: &[NamedOrBlankNode]) {
+fn materialize_union_default(dataset: &mut OxDataset, names: &HashSet<NamedOrBlankNode>) {
     let defaults: Vec<_> = dataset
         .iter()
         .filter(|quad| match quad.graph_name {
@@ -2109,24 +1997,25 @@ fn materialize_union_default(dataset: &mut OxDataset, names: &[NamedOrBlankNode]
 /// dataset, held weakly so a rebind invalidates it, and the graph names.
 #[derive(Default)]
 struct UnionDefaultCache {
-    entry: Option<(Weak<OxDataset>, Vec<NamedOrBlankNode>, Arc<OxDataset>)>,
+    entry: Option<(Weak<OxDataset>, HashSet<NamedOrBlankNode>, Arc<OxDataset>)>,
 }
 
 impl UnionDefaultCache {
     fn get_or_build(
         &mut self,
         dataset: &Arc<OxDataset>,
-        names: &[NamedOrBlankNode],
+        names: Vec<NamedOrBlankNode>,
     ) -> Arc<OxDataset> {
+        let names: HashSet<_> = names.into_iter().collect();
         if let Some((source, cached_names, merged)) = &self.entry {
-            if source.ptr_eq(&Arc::downgrade(dataset)) && cached_names == names {
+            if source.ptr_eq(&Arc::downgrade(dataset)) && cached_names == &names {
                 return merged.clone();
             }
         }
         let mut merged = (**dataset).clone();
-        materialize_union_default(&mut merged, names);
+        materialize_union_default(&mut merged, &names);
         let merged = Arc::new(merged);
-        self.entry = Some((Arc::downgrade(dataset), names.to_vec(), merged.clone()));
+        self.entry = Some((Arc::downgrade(dataset), names, merged.clone()));
         merged
     }
 }
@@ -2188,7 +2077,7 @@ impl PyRdfLibStoreBackend {
     ) -> Arc<OxDataset> {
         let cache = self.union_default.clone();
         let dataset = dataset.clone();
-        py.detach(move || cache.lock().unwrap().get_or_build(&dataset, &names))
+        py.detach(move || cache.lock().unwrap().get_or_build(&dataset, names))
     }
 }
 
@@ -3039,8 +2928,8 @@ impl PyRdfLibStoreBackend {
         let mut parsed = SparqlParser::new()
             .parse_query(query)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-        let bindings = InitBindings::new(py, query, &mut parsed, init_bindings)?;
-        let evaluator = QueryEvaluator::new();
+        let bindings = InitBindings::new(py, &mut parsed, init_bindings)?;
+        let evaluator = bindings.evaluator();
         let backend = self.backend_handle();
         match &backend {
             RdfLibStoreBackend::EnvSnapshotMaterialized { dataset } => {
@@ -3223,8 +3112,8 @@ impl PyRdfLibStoreBackend {
         let mut parsed = SparqlParser::new()
             .parse_query(query)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
-        let bindings = InitBindings::new(py, query, &mut parsed, init_bindings)?;
-        let evaluator = QueryEvaluator::new();
+        let bindings = InitBindings::new(py, &mut parsed, init_bindings)?;
+        let evaluator = bindings.evaluator();
         let backend = self.backend_handle();
         let graph_names = backend.restrict_names(graph_names);
         match &backend {
@@ -3254,30 +3143,28 @@ impl PyRdfLibStoreBackend {
                 // materialized VALUES blocks before handing the query to spareval.
                 let names: Vec<_> = graph_names.iter().map(String::as_str).collect();
                 let scoped_view = rdf5d::View::from_names(snapshot, &names);
-                if parsed.dataset().is_none() {
+                if patch.is_none() && parsed.dataset().is_none() {
                     scoped_view.rewrite_query(&mut parsed);
                 }
                 let mut prepared = evaluator.prepare(&parsed);
                 prepared = bindings.apply(prepared);
-                let named_graphs = snapshot_named_graphs(snapshot).map_err(anyhow_to_pyerr)?;
-                let scoped = filter_named_graphs(&named_graphs, &graph_names);
-                restrict_query_dataset(prepared.dataset_mut(), &scoped);
-                let default_view = parsed
-                    .dataset()
-                    .is_some()
-                    .then(|| query_default_view(snapshot, prepared.dataset_mut()));
+                let default_view;
                 let results = match patch {
                     // Closure view: one flattened, de-duplicated graph (the
                     // root), scoped to the closure's gids. The default graph
                     // and the single named graph are the root IRI.
                     Some(patch) => {
                         let root = NamedNode::new_unchecked(patch_root_iri(patch, snapshot));
-                        prepared
-                            .dataset_mut()
-                            .set_default_graph(vec![GraphName::from(root.clone())]);
-                        prepared
-                            .dataset_mut()
-                            .set_available_named_graphs(vec![root.into()]);
+                        if parsed.dataset().is_some() {
+                            restrict_query_dataset(prepared.dataset_mut(), &[root.into()]);
+                        } else {
+                            prepared
+                                .dataset_mut()
+                                .set_default_graph(vec![GraphName::from(root.clone())]);
+                            prepared
+                                .dataset_mut()
+                                .set_available_named_graphs(vec![root.into()]);
+                        }
                         let gids = gids_for_names(snapshot, &graph_names);
                         prepared.execute(rdf5d::ClosureSparqlView::new(
                             snapshot,
@@ -3286,6 +3173,14 @@ impl PyRdfLibStoreBackend {
                         ))
                     }
                     None => {
+                        let named_graphs =
+                            snapshot_named_graphs(snapshot).map_err(anyhow_to_pyerr)?;
+                        let scoped = filter_named_graphs(&named_graphs, &graph_names);
+                        restrict_query_dataset(prepared.dataset_mut(), &scoped);
+                        default_view = parsed
+                            .dataset()
+                            .is_some()
+                            .then(|| query_default_view(snapshot, prepared.dataset_mut()));
                         prepared
                             .dataset_mut()
                             .set_default_graph(vec![GraphName::DefaultGraph]);
@@ -6591,6 +6486,20 @@ mod tests {
     use rdf5d::{write_file, writer::Term as WriterTerm, Quint, Snapshot};
     use spareval::QueryResults;
     use spargebra::SparqlParser;
+
+    #[test]
+    fn union_default_cache_uses_graph_set() {
+        use super::*;
+        let a: NamedOrBlankNode = NamedNode::new("urn:a").unwrap().into();
+        let b: NamedOrBlankNode = NamedNode::new("urn:b").unwrap().into();
+        let source = Arc::new(OxDataset::new());
+        let mut cache = UnionDefaultCache::default();
+        let first = cache.get_or_build(&source, vec![a.clone(), b.clone()]);
+        let same = cache.get_or_build(&source, vec![b.clone(), a.clone(), a]);
+        assert!(Arc::ptr_eq(&first, &same));
+        let subset = cache.get_or_build(&source, vec![b]);
+        assert!(!Arc::ptr_eq(&first, &subset));
+    }
 
     #[test]
     fn logical_snapshot_collapses_duplicate_graph_names() {
